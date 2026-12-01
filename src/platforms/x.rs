@@ -823,29 +823,7 @@ fn collect_tweet_results(entry: &Value, out: &mut Vec<Value>) {
     }
 }
 
-fn upgrade_x_cover(url: &str) -> String {
-    let (base, query) = match url.split_once('?') {
-        Some((b, q)) => (b, q),
-        None => (url, ""),
-    };
-    let mut parts: Vec<String> = Vec::new();
-    let mut has_name = false;
-    for p in query.split('&').filter(|p| !p.is_empty()) {
-        match p.strip_prefix("name=") {
-            Some(_v) => {
-                has_name = true;
-                parts.push("name=large".to_string());
-            }
-            None => parts.push(p.to_string()),
-        }
-    }
-    if !has_name {
-        parts.push("name=large".to_string());
-    }
-    format!("{base}?{}", parts.join("&"))
-}
-
-fn x_photo_orig(url: &str) -> String {
+fn set_x_media_name(url: &str, name: &str) -> String {
     let (base, query) = match url.split_once('?') {
         Some((b, q)) => (b, q),
         None => (url, ""),
@@ -856,13 +834,13 @@ fn x_photo_orig(url: &str) -> String {
         match p.strip_prefix("name=") {
             Some(_) => {
                 has_name = true;
-                parts.push("name=orig".to_string());
+                parts.push(format!("name={name}"));
             }
             None => parts.push(p.to_string()),
         }
     }
     if !has_name {
-        parts.push("name=orig".to_string());
+        parts.push(format!("name={name}"));
     }
     format!("{base}?{}", parts.join("&"))
 }
@@ -878,7 +856,7 @@ fn append_media_tags(body: &mut String, legacy: &Value) {
         match m["type"].as_str().unwrap_or("") {
             "photo" => {
                 if let Some(url) = m["media_url_https"].as_str() {
-                    let orig = x_photo_orig(url);
+                    let orig = set_x_media_name(url, "orig");
                     body.push_str(&format!(
                         "<img src=\"{}\">",
                         crate::htmltext::escape_attr(&orig)
@@ -899,7 +877,7 @@ fn append_media_tags(body: &mut String, legacy: &Value) {
                             .or_else(|| m["preview_image_url"].as_str())
                             .or_else(|| m["media_url_https"].as_str())
                             .filter(|s| !s.is_empty())
-                            .map(upgrade_x_cover);
+                            .map(|u| set_x_media_name(u, "large"));
                         match poster {
                             Some(p) => body.push_str(&format!(
                                 "<video src=\"{}\" poster=\"{}\"></video>",
@@ -2074,42 +2052,48 @@ mod tests {
     }
 
     #[test]
-    fn x_photo_orig_replaces_existing_name() {
-        assert_eq!(
-            x_photo_orig("https://pbs.twimg.com/media/A.jpg"),
-            "https://pbs.twimg.com/media/A.jpg?name=orig"
-        );
-        assert_eq!(
-            x_photo_orig("https://pbs.twimg.com/media/B.jpg?format=jpg&name=small"),
-            "https://pbs.twimg.com/media/B.jpg?format=jpg&name=orig"
-        );
-        assert_eq!(
-            x_photo_orig("https://pbs.twimg.com/media/C.jpg?name=orig"),
-            "https://pbs.twimg.com/media/C.jpg?name=orig"
-        );
+    fn x_media_name_sets_or_replaces_existing_name() {
+        for (input, expected) in [
+            (
+                "https://pbs.twimg.com/media/A.jpg",
+                "https://pbs.twimg.com/media/A.jpg?name=orig",
+            ),
+            (
+                "https://pbs.twimg.com/media/B.jpg?format=jpg&name=small",
+                "https://pbs.twimg.com/media/B.jpg?format=jpg&name=orig",
+            ),
+            (
+                "https://pbs.twimg.com/media/C.jpg?name=orig",
+                "https://pbs.twimg.com/media/C.jpg?name=orig",
+            ),
+        ] {
+            assert_eq!(set_x_media_name(input, "orig"), expected);
+        }
         assert!(
-            !x_photo_orig("https://pbs.twimg.com/media/D.jpg?name=small").contains("name=small")
+            !set_x_media_name("https://pbs.twimg.com/media/D.jpg?name=small", "orig")
+                .contains("name=small")
         );
-    }
 
-    #[test]
-    fn upgrade_x_cover_modes() {
-        assert_eq!(
-            upgrade_x_cover("https://pbs.twimg.com/media/A.jpg"),
-            "https://pbs.twimg.com/media/A.jpg?name=large"
-        );
-        assert_eq!(
-            upgrade_x_cover("https://pbs.twimg.com/media/B.jpg?format=jpg&name=small"),
-            "https://pbs.twimg.com/media/B.jpg?format=jpg&name=large"
-        );
-        assert_eq!(
-            upgrade_x_cover("https://pbs.twimg.com/media/C.jpg?name=orig"),
-            "https://pbs.twimg.com/media/C.jpg?name=large"
-        );
-        assert_eq!(
-            upgrade_x_cover("https://pbs.twimg.com/media/D.jpg?name=large"),
-            "https://pbs.twimg.com/media/D.jpg?name=large"
-        );
+        for (input, expected) in [
+            (
+                "https://pbs.twimg.com/media/A.jpg",
+                "https://pbs.twimg.com/media/A.jpg?name=large",
+            ),
+            (
+                "https://pbs.twimg.com/media/B.jpg?format=jpg&name=small",
+                "https://pbs.twimg.com/media/B.jpg?format=jpg&name=large",
+            ),
+            (
+                "https://pbs.twimg.com/media/C.jpg?name=orig",
+                "https://pbs.twimg.com/media/C.jpg?name=large",
+            ),
+            (
+                "https://pbs.twimg.com/media/D.jpg?name=large",
+                "https://pbs.twimg.com/media/D.jpg?name=large",
+            ),
+        ] {
+            assert_eq!(set_x_media_name(input, "large"), expected);
+        }
     }
 
     #[test]
