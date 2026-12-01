@@ -27,8 +27,8 @@ pub fn make_entry(
             src: None,
             content: title,
         }),
-        updated: published.map(crate::timeutil::to_chrono),
-        published: published.map(crate::timeutil::to_chrono),
+        updated: published.map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::UTC)),
+        published: published.map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::UTC)),
         authors: vec![Person {
             name: Some(author),
             uri: None,

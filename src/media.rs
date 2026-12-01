@@ -600,7 +600,7 @@ impl PreparedMedia {
 
 fn ensure_outbound_dir(media_dir: &std::path::Path) -> std::io::Result<PathBuf> {
     let date_dir = Timestamp::now()
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .strftime("%Y-%m-%d")
         .to_string();
     let outbound = media_dir.join("outbound").join(date_dir);
@@ -1265,7 +1265,7 @@ async fn download_one(
     let name = format!(
         "{}_{}.{}{}",
         Timestamp::now()
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .strftime("%H%M%S%N"),
         uuid::Uuid::new_v4(),
         ext,

@@ -69,7 +69,7 @@ mod tests {
 
     fn utc_at(year: i16, month: i8, day: i8) -> Timestamp {
         jiff::tz::TimeZone::UTC
-            .to_zoned(jiff::civil::DateTime::new(year, month, day, 0, 0, 0, 0).unwrap())
+            .to_zoned_datetime(jiff::civil::DateTime::new(year, month, day, 0, 0, 0, 0).unwrap())
             .unwrap()
             .timestamp()
     }

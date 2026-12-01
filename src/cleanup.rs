@@ -90,7 +90,7 @@ pub(crate) fn outbound_cutoff(today: Date, ttl_hours: u64) -> Date {
 }
 
 fn utc_today() -> Date {
-    Timestamp::now().to_zoned(TimeZone::UTC).date()
+    Timestamp::now().to_zoned_datetime(TimeZone::UTC).date()
 }
 
 pub async fn cleanup_outbound(

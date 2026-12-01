@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use feed_rs::model::Entry;
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -1330,7 +1330,7 @@ fn tweet_text_to_html(text: &str) -> String {
 }
 
 fn parse_twitter_time(s: &str) -> Option<Timestamp> {
-    Zoned::strptime("%a %b %d %H:%M:%S %z %Y", s)
+    ZonedDateTime::strptime("%a %b %d %H:%M:%S %z %Y", s)
         .ok()
         .map(|z| z.timestamp())
 }
@@ -1385,7 +1385,7 @@ mod tests {
         assert!(t.is_some());
         let dt = t.unwrap();
         assert_eq!(
-            dt.to_zoned(jiff::tz::TimeZone::UTC)
+            dt.to_zoned_datetime(jiff::tz::TimeZone::UTC)
                 .strftime("%Y-%m-%d")
                 .to_string(),
             "2018-10-10"

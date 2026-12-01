@@ -7,7 +7,7 @@ use feed_rs::model::Entry;
 use jiff::{
     civil::{Date, DateTime, Time},
     tz::{Offset, TimeZone},
-    Span, Timestamp, Zoned,
+    Span, Timestamp, ZonedDateTime,
 };
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -903,18 +903,18 @@ fn cst_timestamp(date: Date, time: Time, cst: &TimeZone) -> Option<Timestamp> {
         time.subsec_nanosecond(),
     )
     .ok()?;
-    cst.to_zoned(dt).ok().map(|z| z.timestamp())
+    cst.to_zoned_datetime(dt).ok().map(|z| z.timestamp())
 }
 
 fn cst_midnight(date: Date, cst: &TimeZone) -> Option<Timestamp> {
-    cst.to_zoned(DateTime::from(date))
+    cst.to_zoned_datetime(DateTime::from(date))
         .ok()
         .map(|z| z.timestamp())
 }
 
 fn parse_weibo_time_at(s: &str, now: Timestamp) -> Option<Timestamp> {
     if let Some(rest) = s.split_once(' ').map(|(_, r)| r) {
-        if let Ok(dt) = Zoned::strptime("%b %d %H:%M:%S %z %Y", rest) {
+        if let Ok(dt) = ZonedDateTime::strptime("%b %d %H:%M:%S %z %Y", rest) {
             return Some(dt.timestamp());
         }
     }
@@ -934,13 +934,13 @@ fn parse_weibo_time_at(s: &str, now: Timestamp) -> Option<Timestamp> {
     if let Some(hm) = s.strip_prefix("昨天 ") {
         if let Ok(t) = Time::strptime("%H:%M", hm) {
             let cst = CST.clone();
-            let yesterday = now.to_zoned(cst.clone()).date().yesterday().ok()?;
+            let yesterday = now.to_zoned_datetime(cst.clone()).date().yesterday().ok()?;
             return cst_timestamp(yesterday, t, &cst);
         }
     }
     if s.len() == 5 && s.chars().nth(2) == Some('-') {
         let cst = CST.clone();
-        let cst_now = now.to_zoned(cst.clone());
+        let cst_now = now.to_zoned_datetime(cst.clone());
         let input = format!("{}-{}", cst_now.strftime("%Y"), s);
         if let Ok(md) = Date::strptime("%Y-%m-%d", &input) {
             let midnight = cst_midnight(md, &cst)?;
@@ -1870,7 +1870,7 @@ mod tests {
     fn cst_at(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> Timestamp {
         let cst = CST.clone();
         let dt = DateTime::new(year, month, day, hour, minute, 0, 0).unwrap();
-        cst.to_zoned(dt).unwrap().timestamp()
+        cst.to_zoned_datetime(dt).unwrap().timestamp()
     }
 
     #[test]
@@ -1905,7 +1905,7 @@ mod tests {
     #[test]
     fn parse_weibo_time_yesterday() {
         let yesterday = Timestamp::now()
-            .to_zoned(CST.clone())
+            .to_zoned_datetime(CST.clone())
             .date()
             .yesterday()
             .unwrap();
@@ -1916,7 +1916,10 @@ mod tests {
 
     #[test]
     fn parse_weibo_time_mm_dd_past() {
-        let year = Timestamp::now().to_zoned(CST.clone()).date().year();
+        let year = Timestamp::now()
+            .to_zoned_datetime(CST.clone())
+            .date()
+            .year();
         let t = parse_weibo_time("01-01").expect("01-01 should parse");
         let expected = cst_at(year, 1, 1, 0, 0);
         assert_eq!(t, expected);
@@ -1924,7 +1927,7 @@ mod tests {
 
     #[test]
     fn parse_weibo_time_mm_dd_cross_year() {
-        let now_date = Timestamp::now().to_zoned(CST.clone()).date();
+        let now_date = Timestamp::now().to_zoned_datetime(CST.clone()).date();
         let target = now_date.checked_add(Span::new().days(30)).unwrap();
         let mmdd = format!("{:02}-{:02}", target.month(), target.day());
         let t = parse_weibo_time(&mmdd).unwrap_or_else(|| panic!("{} should parse", mmdd));
@@ -1940,7 +1943,7 @@ mod tests {
     #[test]
     fn parse_weibo_time_mm_dd_cst_new_year() {
         let now = TimeZone::UTC
-            .to_zoned(DateTime::new(2025, 12, 31, 16, 30, 0, 0).unwrap())
+            .to_zoned_datetime(DateTime::new(2025, 12, 31, 16, 30, 0, 0).unwrap())
             .unwrap()
             .timestamp();
         let t = parse_weibo_time_at("01-01", now).expect("01-01 should parse");
