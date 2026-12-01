@@ -870,6 +870,13 @@ impl TailDelivery {
         chat_id: i64,
         chunks: &[String],
     ) -> anyhow::Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        // Overflow is caption continuation: without a delivered carrier it must wait for outbox retry.
+        if !self.caption_delivered && !self.has_carrier() {
+            anyhow::bail!("overflow text has no delivered caption carrier");
+        }
         let reply_to = self.reply_to();
         for chunk in chunks {
             if let Err(e) = send_chunk_with_retry(bot, chat_id, chunk, false, reply_to).await {
@@ -1974,6 +1981,23 @@ mod tests {
             "Telegram API error 400: Bad Request: chat not found"
         ));
         assert!(media_fallback_allowed(1, "request timed out after 600s"));
+    }
+
+    #[tokio::test]
+    async fn overflow_requires_a_delivered_caption_carrier() {
+        let bot = Bot::new("123:abc");
+        let mut tail = TailDelivery::new(None, false, false);
+
+        assert!(tail.send_overflow(&bot, 1, &[]).await.is_ok());
+
+        let err = tail
+            .send_overflow(&bot, 1, &["overflow".to_string()])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "overflow text has no delivered caption carrier"
+        );
     }
 
     #[test]
