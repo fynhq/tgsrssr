@@ -580,13 +580,7 @@ pub struct PreparedMedia {
 
 impl PreparedMedia {
     pub fn empty() -> Self {
-        Self {
-            items: Vec::new(),
-            warnings: Vec::new(),
-            oversized_videos: Vec::new(),
-            setup_failed: false,
-            download_failed: false,
-        }
+        Self::default()
     }
 
     pub fn notify_warnings(&self, include_oversized: bool) -> Vec<String> {
