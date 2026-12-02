@@ -150,8 +150,8 @@ services:
       ## 默认 30 / Default 30
       # LOG_RETENTION_DAYS: "30"
 
-      ## 默认 7；每日 WAL checkpoint 快照保留天数
-      ## Default 7; daily WAL checkpoint snapshot retention
+      ## 默认 7；每日数据库备份保留天数
+      ## Default 7; daily database backup retention
       # BACKUP_RETENTION_DAYS: "7"
 
       ## ===== 日志 / Logging =====

@@ -17,7 +17,7 @@
 - **原生平台抓取**：微博（长文全文、多图补全、视频 HD、投票转 Poll）、X（GraphQL 原图与最高码率视频）、Telegram 公开频道。
 - **不丢消息**：发送失败先降级纯文本，仍失败进入 outbox 持久化重试（1 分钟→2 小时退避，72 小时放弃）。
 - **富媒体管线**：图片/视频混排相册、GIF/文档处理、超限转文档、file_id 去重、流式下载。
-- **富消息增强**：文本超单条上限（约 4094 可见字符）、带媒体文本超 1024 字符，或图片/视频/文档超过 10 个时自动合并为一条富消息，失败回退分段/相册；需 Android/iOS 12.8+、Desktop 6.9.2+、macOS 12.9+、Web K（2026-07-03 后构建），旧客户端提示不支持。
+- **富消息增强**：文本超单条上限（约 4094 可见字符）、带媒体文本超 1024 字符，或图片/视频（含转出的图片文档）超过 10 个时自动合并为一条富消息，失败回退分段/相册；需 Android/iOS 12.8+、Desktop 6.9.2+、macOS 12.9+、Web K（2026-07-03 后构建），旧客户端提示不支持。
 - **多用户与权限分级**：单一管理员 + 白名单；频道归属按邀请者判定，平台 cookie 全局共享。
 - **轻量部署**：Rust 单二进制 + SQLite，Docker 一键启动；常驻内存约 22 MB、CPU 接近 0（compose 默认限 1 GB 内存 / 1 CPU）；界面支持中文/English。
 
@@ -192,7 +192,7 @@ Example channels: [People's Daily](https://t.me/peoplesdailyzh) (Weibo), [Elon M
 - **Native platform fetching**: Weibo (full long-form text, multi-image completion, HD video, polls → TG Poll), X (GraphQL original images and highest-bitrate video), public Telegram channels.
 - **No message loss**: failed sends fall back to plain text, then enter a persistent outbox (1 min → 2 h backoff, abandoned after 72 h).
 - **Rich media pipeline**: mixed photo/video albums, GIF/document handling, oversized media → documents, file_id dedup, streaming downloads.
-- **Rich-message enhancement**: text over the single-message limit (about 4,094 visible chars), media posts over 1,024 characters, or more than 10 photos/videos/documents are combined into one rich message, falling back to the split/album path on failure. Requires Android/iOS 12.8+, Desktop 6.9.2+, macOS 12.9+, and Web K builds from 2026-07-03 or later; older clients show an unsupported message.
+- **Rich-message enhancement**: text over the single-message limit (about 4,094 visible chars), media posts over 1,024 characters, or more than 10 photos/videos (including image documents) are combined into one rich message, falling back to the split/album path on failure. Requires Android/iOS 12.8+, Desktop 6.9.2+, macOS 12.9+, and Web K builds from 2026-07-03 or later; older clients show an unsupported message.
 - **Multi-user + admin tiers**: one admin + whitelist; channel ownership by inviter; shared platform cookies.
 - **Lightweight deployment**: single Rust binary + SQLite, one-command Docker startup; about 22 MB resident memory and near-zero CPU (the bundled compose file caps it at 1 GB RAM / 1 CPU); Chinese/English UI.
 
