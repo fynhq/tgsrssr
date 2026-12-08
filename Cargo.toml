@@ -71,7 +71,7 @@ dptree = "0.5.1"
 imagesize = "0.15.0"
 
 # Filesystem traversal (cleanup)
-walkdir = "2.5.0"
+walkdir = "3.0.0"
 
 # Serialization / time / URL
 serde_json = "1.0"

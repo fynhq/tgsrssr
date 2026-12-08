@@ -42,10 +42,16 @@ use config::Config;
 use i18n::Lang;
 use state::AppState;
 
+// reqwest 0.13 uses rustls-no-provider; install ring before any client is built.
+// rustls 0.23.48 deprecates the ring provider for lacking post-quantum kx; ring stays deliberate (see docs/dependencies.md).
+fn install_ring_crypto_provider() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // reqwest 0.13 uses rustls-no-provider; install ring before any client is built.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_ring_crypto_provider();
 
     let cfg = Config::from_env()?;
 
@@ -593,7 +599,7 @@ mod tests {
 
     #[test]
     fn rustls_provider_install_allows_reqwest_client_build() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_crypto_provider();
         reqwest::Client::builder()
             .no_proxy()
             .build()
