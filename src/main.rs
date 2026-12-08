@@ -43,7 +43,7 @@ use i18n::Lang;
 use state::AppState;
 
 // reqwest 0.13 uses rustls-no-provider; install ring before any client is built.
-// rustls 0.23.48 deprecates the ring provider for lacking post-quantum kx; ring stays deliberate (see docs/dependencies.md).
+// rustls 0.23.48 deprecates the ring provider for lacking post-quantum kx; ring stays (aws-lc-rs is not compiled).
 fn install_ring_crypto_provider() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
