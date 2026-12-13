@@ -175,14 +175,6 @@ impl AppState {
             } else {
                 b = b.no_proxy();
             }
-            #[cfg(target_os = "android")]
-            {
-                let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                    .iter()
-                    .map(|der| reqwest::Certificate::from_der(der.as_ref()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                b = b.tls_certs_only(roots);
-            }
             Ok(b.build()?)
         }
 

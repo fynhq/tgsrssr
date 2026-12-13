@@ -51,7 +51,7 @@ tar xzf tgsrssr-vX.Y.Z-<arch>-musl.tar.gz
 TELOXIDE_TOKEN=xxx ADMIN_USER_IDS=123 ./tgsrssr
 ```
 
-> 需自行安装 ffmpeg（视频缩略图/时长）。Android（Termux）包为 `tgsrssr-vX.Y.Z-aarch64-android.tar.gz`（Android 7+/API 24，非普通 Android 应用），同样需 ffmpeg；TLS 使用内置 Mozilla 根证书。
+> 需自行安装 ffmpeg（视频缩略图/时长）。
 
 ### 首次使用
 
@@ -161,7 +161,7 @@ services:
 ## 开发者
 
 - Rust 1.96+；`cargo build --release --locked`；表结构见 [`migrations/`](migrations/)。
-- CI 在 tag push 时构建 amd64/arm64 镜像，并上传 Linux musl 与 Android（Termux）静态二进制及合并的 `SHA256SUMS`；Docker 部署推荐 Linux，macOS/Windows 需 bridge 网络。
+- CI 在 tag push 时构建 amd64/arm64 镜像，并上传 Linux musl 静态二进制及合并的 `SHA256SUMS`；Docker 部署推荐 Linux，macOS/Windows 需 bridge 网络。
 
 ## 致谢
 
@@ -226,7 +226,7 @@ tar xzf tgsrssr-vX.Y.Z-<arch>-musl.tar.gz
 TELOXIDE_TOKEN=xxx ADMIN_USER_IDS=123 ./tgsrssr
 ```
 
-> ffmpeg must be installed separately (video thumbnails/duration). Android (Termux) builds are published as `tgsrssr-vX.Y.Z-aarch64-android.tar.gz` (Android 7+/API 24, Termux only; not a regular Android app) and also require ffmpeg; the Android build validates HTTPS with bundled Mozilla roots.
+> ffmpeg must be installed separately (video thumbnails/duration).
 
 ### First use
 
@@ -336,7 +336,7 @@ services:
 ## Developers
 
 - Rust 1.96+; `cargo build --release --locked`; schema lives in [`migrations/`](migrations/).
-- CI builds amd64/arm64 images on tag push and uploads Linux musl and Android (Termux) static binaries with a combined `SHA256SUMS`; Docker deployment is recommended on Linux, while macOS/Windows Docker Desktop requires bridge networking.
+- CI builds amd64/arm64 images on tag push and uploads Linux musl static binaries with a combined `SHA256SUMS`; Docker deployment is recommended on Linux, while macOS/Windows Docker Desktop requires bridge networking.
 
 ## Acknowledgements
 
