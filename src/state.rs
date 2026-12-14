@@ -156,6 +156,9 @@ impl AppState {
             ssrf_guard: bool,
         ) -> anyhow::Result<reqwest::Client> {
             let mut b = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(
+                    crate::config::HTTP_CONNECT_TIMEOUT_SECS,
+                ))
                 .timeout(std::time::Duration::from_secs(30))
                 .read_timeout(std::time::Duration::from_secs(30))
                 .pool_max_idle_per_host(2)

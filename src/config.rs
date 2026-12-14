@@ -8,6 +8,7 @@ pub enum TrustedPrivateScope {
 
 pub const FETCH_CONCURRENCY: usize = 8;
 pub const DOWNLOAD_CONCURRENCY: usize = 4;
+pub const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const LONG_IMAGE_ASPECT_RATIO: f64 = 8.0;
 
 #[derive(Debug, Clone)]

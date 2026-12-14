@@ -172,6 +172,7 @@ pub struct PlatformDef {
     pub needs_cookie: bool,
     pub known_sent: bool,
     pub enrichment: bool,
+    pub rate_limit_cooldown_secs: u64,
     pub match_url: fn(&str) -> bool,
     pub canonical_url: fn(&str) -> Option<String>,
     pub fetch: PlatformFetchFn,
@@ -186,6 +187,7 @@ pub const PLATFORMS: &[PlatformDef] = &[
         needs_cookie: true,
         known_sent: true,
         enrichment: true,
+        rate_limit_cooldown_secs: 900,
         match_url: weibo::is_weibo_url,
         canonical_url: |url| {
             weibo::parse_uid(url).map(|uid| format!("https://weibo.com/u/{}", uid))
@@ -200,6 +202,7 @@ pub const PLATFORMS: &[PlatformDef] = &[
         needs_cookie: true,
         known_sent: false,
         enrichment: false,
+        rate_limit_cooldown_secs: 600,
         match_url: x::is_x_url,
         canonical_url: |url| {
             x::parse_screen_name(url)
@@ -215,6 +218,7 @@ pub const PLATFORMS: &[PlatformDef] = &[
         needs_cookie: false,
         known_sent: false,
         enrichment: false,
+        rate_limit_cooldown_secs: 0,
         match_url: telegram::is_telegram_url,
         canonical_url: |url| {
             telegram::parse_channel_name(url)
@@ -455,6 +459,7 @@ pub async fn migrate_legacy_cookies(state: &AppState) {
         crate::db::setting_key::PLATFORM_HEALTH_PREFIX,
         crate::db::setting_key::PLATFORM_STREAK_PREFIX,
         crate::db::setting_key::COOKIE_EXPIRED_NOTIFIED_PREFIX,
+        crate::db::setting_key::PLATFORM_COOLDOWN_PREFIX,
     ] {
         if let Ok(hrows) = crate::db::get_settings_by_prefix(&state.db, prefix).await {
             for (key, _) in &hrows {
@@ -480,7 +485,7 @@ pub async fn update_cookie(state: &AppState, platform: &str, value: &str) -> any
 
 #[cfg(test)]
 mod tests {
-    use super::{api_authority, is_sensitive_header};
+    use super::{api_authority, find_platform, is_sensitive_header};
 
     #[test]
     fn authority_normalizes_case_and_default_ports() {
@@ -501,6 +506,19 @@ mod tests {
             api_authority("https://api.x.com/a")
         );
         assert_eq!(api_authority("not a url"), None);
+    }
+
+    #[test]
+    fn rate_limit_cooldown_is_declared_per_platform() {
+        assert_eq!(
+            find_platform("weibo").unwrap().rate_limit_cooldown_secs,
+            900
+        );
+        assert_eq!(find_platform("x").unwrap().rate_limit_cooldown_secs, 600);
+        assert_eq!(
+            find_platform("telegram").unwrap().rate_limit_cooldown_secs,
+            0
+        );
     }
 
     #[test]

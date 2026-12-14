@@ -32,6 +32,7 @@ pub async fn register_fetch_job(
     sched: &JobScheduler,
     state: AppState,
     bot: Bot,
+    probe_bot: Bot,
 ) -> anyhow::Result<()> {
     let interval = SCHEDULER_INTERVAL_MINUTES;
     let expr = format!("0 */{} * * * *", interval);
@@ -40,8 +41,9 @@ pub async fn register_fetch_job(
         .add(Job::new_async(expr.as_str(), move |_uuid, _l| {
             let state = state.clone();
             let bot = bot.clone();
+            let probe_bot = probe_bot.clone();
             Box::pin(async move {
-                if let Err(e) = run_fetch_cycle(&state, &bot).await {
+                if let Err(e) = run_fetch_cycle(&state, &bot, &probe_bot).await {
                     error!(error = %e, "fetch cycle failed");
                 }
             })
@@ -56,15 +58,41 @@ pub async fn register_fetch_job(
     Ok(())
 }
 
-pub async fn register_heal_job(sched: &JobScheduler, state: AppState) -> anyhow::Result<()> {
-    const AUTO_HEAL_COOLDOWN_HOURS: i64 = 3;
-    let expr = "0 0 * * * *";
+pub async fn register_heal_job(
+    sched: &JobScheduler,
+    state: AppState,
+    probe_bot: Bot,
+) -> anyhow::Result<()> {
+    const AUTO_HEAL_FETCH_COOLDOWN_MINUTES: i64 = 180;
+    const AUTO_HEAL_SEND_COOLDOWN_MINUTES: i64 = 15;
+    let expr = "0 */5 * * * *";
 
     sched
         .add(Job::new_async(expr, move |_uuid, _l| {
             let state = state.clone();
+            let probe_bot = probe_bot.clone();
             Box::pin(async move {
-                match db::reenable_due_auto_disabled(&state.db, AUTO_HEAL_COOLDOWN_HOURS).await {
+                let allow_send_heal = match db::has_due_send_auto_disabled(
+                    &state.db,
+                    AUTO_HEAL_SEND_COOLDOWN_MINUTES,
+                )
+                .await
+                {
+                    Ok(false) => false,
+                    Ok(true) => probe_bot.get_me().await.is_ok(),
+                    Err(e) => {
+                        warn!(error = %e, "auto-heal: due check failed, deferring");
+                        return;
+                    }
+                };
+                match db::reenable_due_auto_disabled(
+                    &state.db,
+                    AUTO_HEAL_FETCH_COOLDOWN_MINUTES,
+                    AUTO_HEAL_SEND_COOLDOWN_MINUTES,
+                    allow_send_heal,
+                )
+                .await
+                {
                     Ok(0) => {}
                     Ok(n) => info!(
                         count = n,
@@ -77,7 +105,8 @@ pub async fn register_heal_job(sched: &JobScheduler, state: AppState) -> anyhow:
         .await?;
 
     info!(
-        cooldown_hours = AUTO_HEAL_COOLDOWN_HOURS,
+        fetch_cooldown_minutes = AUTO_HEAL_FETCH_COOLDOWN_MINUTES,
+        send_cooldown_minutes = AUTO_HEAL_SEND_COOLDOWN_MINUTES,
         "auto-heal job registered"
     );
     Ok(())
@@ -85,8 +114,8 @@ pub async fn register_heal_job(sched: &JobScheduler, state: AppState) -> anyhow:
 
 // read_streak returns None on a transient DB error; callers must not write 0 back and reset the streak.
 async fn read_streak(state: &AppState, key: &str, platform: &'static str) -> Option<i64> {
-    match db::get_setting(&state.db, key).await {
-        Ok(v) => Some(v.and_then(|s| s.parse().ok()).unwrap_or(0)),
+    match db::get_setting_i64(&state.db, key).await {
+        Ok(v) => Some(v),
         Err(e) => {
             warn!(platform = platform, error = %e, "streak read failed, deferring to next round");
             None
@@ -109,8 +138,8 @@ async fn note_zero_entry_round(state: &AppState, sub: &db::SubRow, round_zero: b
         }
         return;
     }
-    let prev = match db::get_setting(&state.db, &key).await {
-        Ok(v) => v.and_then(|s| s.parse().ok()).unwrap_or(0),
+    let prev = match db::get_setting_i64(&state.db, &key).await {
+        Ok(v) => v,
         Err(e) => {
             warn!(feed = %sub.feed_url, error = %e, "stale-zero streak read failed, skipping this round");
             return;
@@ -144,7 +173,7 @@ struct PlatRoundStats {
     active_counts_valid: bool,
 }
 
-async fn run_fetch_cycle(state: &AppState, bot: &Bot) -> anyhow::Result<()> {
+async fn run_fetch_cycle(state: &AppState, bot: &Bot, probe_bot: &Bot) -> anyhow::Result<()> {
     if state
         .fetch_cycle_active
         .compare_exchange(
@@ -159,6 +188,10 @@ async fn run_fetch_cycle(state: &AppState, bot: &Bot) -> anyhow::Result<()> {
         return Ok(());
     }
     let _guard = crate::state::ActiveFlagGuard(state.fetch_cycle_active.clone());
+    if let Err(e) = probe_bot.get_me().await {
+        warn!(error = %e, "bot api unreachable, skipping fetch cycle");
+        return Ok(());
+    }
     let allowed_owner_ids = state.config.allowed_owner_ids();
 
     let (total_due, due) = db::get_due_subscriptions(&state.db, &allowed_owner_ids).await?;
@@ -230,6 +263,16 @@ async fn run_fetch_cycle(state: &AppState, bot: &Bot) -> anyhow::Result<()> {
     let mut plat_ok = 0usize;
     let mut plat_fail = 0usize;
     for (sub, cfg) in platform_subs {
+        if let Some(p) = platform_of_url(&sub.feed_url) {
+            if platform_cooldown_active(state, p).await {
+                info!(
+                    feed = %sub.feed_url,
+                    platform = p,
+                    "platform rate-limit cooldown active, skipping source"
+                );
+                continue;
+            }
+        }
         if !first_platform {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -432,9 +475,12 @@ async fn handle_send_failure(ctx: &SendFailureCtx<'_>) -> anyhow::Result<policy:
             ),
         }
     }
-    if record_send_failure(bot, state, sub, cfg, lang, feed_title, e).await {
-        return Ok(policy::FlowAction::DeferBreak);
-    }
+    let err_str = format!("{:#}", e);
+    let failures = if sendpolicy::counts_toward_send_disable(&err_str) {
+        bump_send_failure(state, cfg).await
+    } else {
+        0
+    };
 
     let queued = match db::outbox_count_for_feed(&state.db, &cfg.chat_id, &cfg.feed_url).await {
         Ok(n) => n,
@@ -449,7 +495,8 @@ async fn handle_send_failure(ctx: &SendFailureCtx<'_>) -> anyhow::Result<policy:
             queued,
             "outbox queue reached the per-source limit; disabling source"
         );
-        match db::auto_disable_subscription(&state.db, sub.id).await {
+        match db::auto_disable_subscription(&state.db, sub.id, db::DisableReason::OutboxFull).await
+        {
             Ok(true) => {
                 let name = if feed_title.is_empty() {
                     &cfg.feed_url
@@ -486,7 +533,7 @@ async fn handle_send_failure(ctx: &SendFailureCtx<'_>) -> anyhow::Result<policy:
                 &elink,
             );
             notify_owner_html(bot, state, &cfg.chat_id, &msg).await;
-            return Ok(policy::FlowAction::Continue);
+            return Ok(disable_after_send_failures(ctx, failures, &err_str).await);
         }
     };
     let media_json = serde_json::to_string(media_items).unwrap_or_default();
@@ -569,7 +616,7 @@ async fn handle_send_failure(ctx: &SendFailureCtx<'_>) -> anyhow::Result<policy:
             notify_owner_html(bot, state, &cfg.chat_id, &msg).await;
         }
     }
-    Ok(policy::FlowAction::Continue)
+    Ok(disable_after_send_failures(ctx, failures, &err_str).await)
 }
 
 enum MediaGateAction {
@@ -625,8 +672,8 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
         }
         if has_download_warnings {
             let retry_key = db::setting_key::media_dl_fail(&cfg.chat_id, &cfg.feed_url, eid);
-            let stored = match db::get_setting(&state.db, &retry_key).await {
-                Ok(v) => v.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
+            let stored = match db::get_setting_i64(&state.db, &retry_key).await {
+                Ok(v) => v,
                 Err(e) => {
                     warn!(entry_id = %eid, feed = %cfg.feed_url, error = %e, "media_dl_fail counter read failed, deferring to next round");
                     return Ok(MediaGateAction::DeferContinue);
@@ -693,8 +740,8 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
     let mut dl_retry_note = String::new();
     if ctx.mode != ContentMode::MediaOnly && prepared.download_failed {
         let retry_key = db::setting_key::media_dl_fail(&cfg.chat_id, &cfg.feed_url, eid);
-        let stored = match db::get_setting(&state.db, &retry_key).await {
-            Ok(v) => v.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
+        let stored = match db::get_setting_i64(&state.db, &retry_key).await {
+            Ok(v) => v,
             Err(e) => {
                 warn!(entry_id = %eid, feed = %cfg.feed_url, error = %e, "media_dl_fail counter read failed, deferring to next round");
                 return Ok(MediaGateAction::DeferContinue);
@@ -746,6 +793,27 @@ async fn handle_fetch_failure(
 
     if let Some(p) = platform_of_url(&sub.feed_url) {
         stats.last_err.lock().await.insert(p, err_msg.clone());
+        if matches!(
+            e.chain()
+                .find_map(|c| c.downcast_ref::<crate::platforms::PlatformError>()),
+            Some(crate::platforms::PlatformError::RateLimited { .. })
+        ) {
+            let cooldown = crate::platforms::find_platform(p)
+                .map(|def| def.rate_limit_cooldown_secs)
+                .unwrap_or(0);
+            if cooldown > 0 {
+                let until = Timestamp::now().as_second() + cooldown as i64;
+                if let Err(werr) = db::set_setting(
+                    &state.db,
+                    &db::setting_key::platform_cooldown(p),
+                    &until.to_string(),
+                )
+                .await
+                {
+                    warn!(platform = p, error = %werr, "platform cooldown write failed");
+                }
+            }
+        }
     }
 
     if marks_cookie_expired(e, &err_msg) {
@@ -759,7 +827,7 @@ async fn handle_fetch_failure(
     let count = db::increment_error_count(&state.db, sub.id, &err_msg).await?;
 
     if count >= state.config.max_fetch_errors && sub.active == 1 {
-        if !db::auto_disable_subscription(&state.db, sub.id).await? {
+        if !db::auto_disable_subscription(&state.db, sub.id, db::DisableReason::Fetch).await? {
             info!(
                 feed = %sub.feed_url,
                 "skip auto-disable: subscription paused by user during this round"
@@ -1074,6 +1142,31 @@ enum FeedFetchError {
     Failed(anyhow::Error),
 }
 
+const FETCH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+const FETCH_SERVER_ERROR_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+const FETCH_RATE_LIMIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn fetch_retry_delay(err: &anyhow::Error) -> Option<std::time::Duration> {
+    for cause in err.chain() {
+        if let Some(re) = cause.downcast_ref::<reqwest::Error>() {
+            if re.is_timeout() || re.is_connect() || re.is_body() || re.is_decode() {
+                return Some(FETCH_RETRY_DELAY);
+            }
+        }
+        if let Some(status) = cause.downcast_ref::<fetcher::HttpStatusError>() {
+            return match status.status {
+                429 => Some(FETCH_RATE_LIMIT_RETRY_DELAY),
+                500..=599 => Some(FETCH_SERVER_ERROR_RETRY_DELAY),
+                _ => None,
+            };
+        }
+    }
+    if format!("{:#}", err).contains("dns resolve failed") {
+        return Some(FETCH_RETRY_DELAY);
+    }
+    None
+}
+
 async fn fetch_feed_with_retry(
     state: &AppState,
     sub: &db::SubRow,
@@ -1081,7 +1174,6 @@ async fn fetch_feed_with_retry(
     lang: Lang,
     allow_trusted_private: bool,
 ) -> Result<fetcher::FetchResult, FeedFetchError> {
-    let is_rss_source = platform_of_url(&sub.feed_url).is_none();
     let known_sent_snapshot: Option<std::collections::HashSet<String>> =
         if crate::platforms::platform_for_url(&sub.feed_url).is_some_and(|p| p.known_sent) {
             match db::sent_entry_ids_recent(
@@ -1114,19 +1206,19 @@ async fn fetch_feed_with_retry(
         allow_trusted_private,
         enrichment: fetcher::Enrichment::Full,
     };
-    let result = fetcher::fetch_feed(state, &sub.feed_url, &fetch_opts).await;
-    let result = match result {
-        Err(ref e) if is_rss_source && sendpolicy::is_net_error(&format!("{:#}", e)) => {
+    let mut result = fetcher::fetch_feed(state, &sub.feed_url, &fetch_opts).await;
+    if let Err(e) = &result {
+        if let Some(delay) = fetch_retry_delay(e) {
             warn!(
                 feed = %sub.feed_url,
                 error = format!("{:#}", e),
-                "fetch transient error, retrying once after 2s"
+                delay_secs = delay.as_secs(),
+                "fetch transient error, retrying once"
             );
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            fetcher::fetch_feed(state, &sub.feed_url, &fetch_opts).await
+            tokio::time::sleep(delay).await;
+            result = fetcher::fetch_feed(state, &sub.feed_url, &fetch_opts).await;
         }
-        other => other,
-    };
+    }
     drop(known_sent_snapshot);
     result.map_err(FeedFetchError::Failed)
 }
@@ -1398,6 +1490,23 @@ fn platform_of_url(feed_url: &str) -> Option<&'static str> {
     crate::platforms::platform_for_url(feed_url).map(|p| p.id)
 }
 
+fn cooldown_active(stored: Option<&str>, now: i64) -> bool {
+    stored
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|until| until > now)
+}
+
+async fn platform_cooldown_active(state: &AppState, platform: &'static str) -> bool {
+    let key = db::setting_key::platform_cooldown(platform);
+    match db::get_setting(&state.db, &key).await {
+        Ok(v) => cooldown_active(v.as_deref(), Timestamp::now().as_second()),
+        Err(e) => {
+            warn!(platform = platform, error = %e, "platform cooldown read failed, proceeding");
+            false
+        }
+    }
+}
+
 // One owner for the platform health sample: ok/failed both derive from the feed status.
 async fn record_platform_outcome(stats: &PlatRoundStats, feed_url: &str, ok: bool) {
     let Some(p) = platform_of_url(feed_url) else {
@@ -1512,6 +1621,7 @@ pub async fn register_outbox_retry_job(
     sched: &JobScheduler,
     state: AppState,
     bot: Bot,
+    probe_bot: Bot,
 ) -> anyhow::Result<()> {
     sched
         .add(Job::new_async(
@@ -1519,8 +1629,9 @@ pub async fn register_outbox_retry_job(
             move |_uuid, _l| {
                 let state = state.clone();
                 let bot = bot.clone();
+                let probe_bot = probe_bot.clone();
                 Box::pin(async move {
-                    if let Err(e) = run_outbox_retry(&state, &bot).await {
+                    if let Err(e) = run_outbox_retry(&state, &bot, &probe_bot).await {
                         error!(error = %e, "outbox retry cycle failed");
                     }
                 })
@@ -1562,58 +1673,56 @@ fn migrated_chat_id_from_error(e: &anyhow::Error) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-async fn record_send_failure(
-    bot: &Bot,
-    state: &AppState,
-    sub: &db::SubRow,
-    cfg: &db::EffectiveConfig,
-    lang: Lang,
-    feed_title: &str,
-    err: &anyhow::Error,
-) -> bool {
+async fn bump_send_failure(state: &AppState, cfg: &db::EffectiveConfig) -> i64 {
     let key = db::setting_key::send_fail(&cfg.chat_id, &cfg.feed_url);
-    let stored = match db::get_setting(&state.db, &key).await {
-        Ok(v) => v.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
+    let stored = match db::get_setting_i64(&state.db, &key).await {
+        Ok(v) => v,
         Err(e) => {
             warn!(feed = %cfg.feed_url, error = %e, "send-failure counter read failed");
-            return false;
+            return 0;
         }
     };
     let count = stored + 1;
     if let Err(e) = db::set_setting(&state.db, &key, &count.to_string()).await {
         warn!(feed = %cfg.feed_url, error = %e, "send-failure counter write failed");
-        return false;
+        return 0;
     }
-    if count < MAX_SEND_FAILURES {
-        return false;
-    }
+    count
+}
 
-    let err_str = format!("{:#}", err);
-    let permanent = sendpolicy::is_permanent_chat_error(&err_str);
-    match db::auto_disable_subscription(&state.db, sub.id).await {
+async fn disable_after_send_failures(
+    ctx: &SendFailureCtx<'_>,
+    failures: i64,
+    err_str: &str,
+) -> policy::FlowAction {
+    if failures < MAX_SEND_FAILURES {
+        return policy::FlowAction::Continue;
+    }
+    let state = ctx.state;
+    let cfg = ctx.cfg;
+    match db::auto_disable_subscription(&state.db, ctx.sub.id, db::DisableReason::Send).await {
         Ok(true) => {
-            let name = if feed_title.is_empty() {
+            let name = if ctx.feed_title.is_empty() {
                 &cfg.feed_url
             } else {
-                feed_title
+                ctx.feed_title
             };
-            let msg = i18n::t(lang, "notif_send_failed_disabled")
+            let msg = i18n::t(ctx.lang, "notif_send_failed_disabled")
                 .replacen("{}", &push::escape_html(name), 1)
-                .replacen("{}", &count.to_string(), 1);
-            notify_owner_html(bot, state, &cfg.chat_id, &msg).await;
+                .replacen("{}", &failures.to_string(), 1);
+            notify_owner_html(ctx.bot, state, &cfg.chat_id, &msg).await;
             warn!(
                 feed = %cfg.feed_url,
-                failures = count,
-                permanent,
+                failures,
                 error = %err_str,
                 "source auto-disabled after repeated send failures"
             );
-            true
+            policy::FlowAction::DeferBreak
         }
-        Ok(false) => false,
+        Ok(false) => policy::FlowAction::Continue,
         Err(e) => {
             warn!(feed = %cfg.feed_url, error = %e, "failed to auto-disable after send failures");
-            false
+            policy::FlowAction::Continue
         }
     }
 }
@@ -1711,7 +1820,7 @@ async fn maybe_notify_outbox_media_lost(
     }
 }
 
-async fn run_outbox_retry(state: &AppState, bot: &Bot) -> anyhow::Result<()> {
+async fn run_outbox_retry(state: &AppState, bot: &Bot, probe_bot: &Bot) -> anyhow::Result<()> {
     if state
         .outbox_retry_active
         .compare_exchange(
@@ -1725,6 +1834,10 @@ async fn run_outbox_retry(state: &AppState, bot: &Bot) -> anyhow::Result<()> {
         return Ok(());
     }
     let _guard = crate::state::ActiveFlagGuard(state.outbox_retry_active.clone());
+    if let Err(e) = probe_bot.get_me().await {
+        warn!(error = %e, "bot api unreachable, skipping outbox retry");
+        return Ok(());
+    }
 
     let now = Timestamp::now().as_second();
     let allowed_owner_ids = state.config.allowed_owner_ids();
@@ -2119,5 +2232,79 @@ mod tests {
         assert_eq!(stale_zero_next(39), (40, true));
         assert_eq!(stale_zero_next(40), (41, false));
         assert_eq!(stale_zero_next(60), (61, false));
+    }
+
+    #[test]
+    fn cooldown_active_compares_timestamp() {
+        assert!(cooldown_active(Some("100"), 99));
+        assert!(!cooldown_active(Some("100"), 100));
+        assert!(!cooldown_active(Some("not-a-number"), 0));
+        assert!(!cooldown_active(None, 0));
+    }
+
+    #[test]
+    fn fetch_retry_delay_covers_only_transient_failures() {
+        let status = |code: u16| {
+            anyhow::Error::new(crate::fetcher::HttpStatusError {
+                status: code,
+                message: format!("HTTP {code}"),
+            })
+        };
+        assert_eq!(
+            fetch_retry_delay(&anyhow::anyhow!("dns resolve failed: https://example.com")),
+            Some(FETCH_RETRY_DELAY)
+        );
+        assert_eq!(
+            fetch_retry_delay(&status(429)),
+            Some(FETCH_RATE_LIMIT_RETRY_DELAY)
+        );
+        assert_eq!(
+            fetch_retry_delay(&status(500)),
+            Some(FETCH_SERVER_ERROR_RETRY_DELAY)
+        );
+        assert_eq!(
+            fetch_retry_delay(&status(503)),
+            Some(FETCH_SERVER_ERROR_RETRY_DELAY)
+        );
+        for code in [400, 401, 403, 404, 304] {
+            assert_eq!(fetch_retry_delay(&status(code)), None, "HTTP {code}");
+        }
+        for message in [
+            "parse failed: https://example.com",
+            "too many redirects (>5): https://example.com",
+            "redirect without Location header",
+            "blocked: private/loopback address: http://127.0.0.1/",
+            "Weibo cookie expired: HTTP 401",
+            "weibo API returned an error: bad request",
+        ] {
+            assert_eq!(
+                fetch_retry_delay(&anyhow::anyhow!("{message}")),
+                None,
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_retry_delay_treats_reqwest_connect_errors_as_transient() {
+        crate::install_ring_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let err = client
+            .get(format!("http://{}/", addr))
+            .send()
+            .await
+            .expect_err("closed port must refuse the connection");
+        assert!(err.is_connect());
+        assert_eq!(
+            fetch_retry_delay(&anyhow::Error::new(err)),
+            Some(FETCH_RETRY_DELAY)
+        );
     }
 }

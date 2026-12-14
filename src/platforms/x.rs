@@ -527,7 +527,10 @@ async fn gql_request_once(
         return Err(anyhow::Error::new(StaleQueryIdError));
     }
     if !status.is_success() {
-        anyhow::bail!("X API HTTP {}", status);
+        return Err(crate::fetcher::http_status_error(
+            status,
+            format!("X API HTTP {}", status),
+        ));
     }
 
     let json: Value = crate::fetcher::read_json_capped(resp, "X API").await?;

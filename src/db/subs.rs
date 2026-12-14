@@ -102,7 +102,7 @@ pub async fn add_subscription_with_sent(
         r#"INSERT INTO subscriptions (chat_id, feed_url, feed_title, title_overridden, active, error_count)
            VALUES (?1, ?2, ?3, 0, 1, 0)
            ON CONFLICT(chat_id, feed_url) DO UPDATE SET active = 1, error_count = 0, last_error = NULL,
-           auto_disabled = 0, disabled_at = NULL,
+           auto_disabled = 0, disabled_at = NULL, disable_reason = NULL,
            feed_title = CASE WHEN title_overridden = 1 THEN feed_title ELSE excluded.feed_title END"#,
     )
     .bind(chat_id)
@@ -324,7 +324,7 @@ pub async fn set_subscription_active(
     let mut tx = db.begin().await?;
     if active {
         let res = sqlx::query(
-            "UPDATE subscriptions SET active = 1, auto_disabled = 0, disabled_at = NULL, error_count = 0, last_error = NULL WHERE id = ? AND chat_id = ?",
+            "UPDATE subscriptions SET active = 1, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL, error_count = 0, last_error = NULL WHERE id = ? AND chat_id = ?",
         )
         .bind(sub_id)
         .bind(chat_id)
@@ -353,7 +353,7 @@ pub async fn set_subscription_active(
         }
     } else {
         let res = sqlx::query(
-            "UPDATE subscriptions SET active = 0, auto_disabled = 0, disabled_at = NULL WHERE id = ? AND chat_id = ?",
+            "UPDATE subscriptions SET active = 0, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL WHERE id = ? AND chat_id = ?",
         )
         .bind(sub_id)
         .bind(chat_id)
@@ -368,28 +368,79 @@ pub async fn set_subscription_active(
     Ok(true)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisableReason {
+    Fetch,
+    Send,
+    OutboxFull,
+}
+
+impl DisableReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fetch => "fetch",
+            Self::Send => "send",
+            Self::OutboxFull => "outbox_full",
+        }
+    }
+}
+
 // The active = 1 guard is required: without it an auto-disable can override a manual pause made during the fetch round.
-pub async fn auto_disable_subscription(db: &Db, sub_id: i64) -> anyhow::Result<bool> {
+pub async fn auto_disable_subscription(
+    db: &Db,
+    sub_id: i64,
+    reason: DisableReason,
+) -> anyhow::Result<bool> {
     let res = sqlx::query(
-        "UPDATE subscriptions SET active = 0, auto_disabled = 1, disabled_at = datetime('now') WHERE id = ? AND active = 1",
+        "UPDATE subscriptions SET active = 0, auto_disabled = 1, disabled_at = datetime('now'), disable_reason = ? WHERE id = ? AND active = 1",
     )
+    .bind(reason.as_str())
     .bind(sub_id)
     .execute(db)
     .await?;
     Ok(res.rows_affected() == 1)
 }
 
-pub async fn reenable_due_auto_disabled(db: &Db, cooldown_hours: i64) -> anyhow::Result<u64> {
-    let mut tx = db.begin().await?;
-    let due: Vec<(String, String)> = sqlx::query_as(
-        r#"SELECT chat_id, feed_url FROM subscriptions
-           WHERE active = 0 AND auto_disabled = 1
+const AUTO_DISABLED_DUE_PREDICATE: &str = r#"active = 0 AND auto_disabled = 1
              AND disabled_at IS NOT NULL
-             AND (julianday('now') - julianday(disabled_at)) * 24 >= ?"#,
+             AND (
+               ((disable_reason IS NULL OR disable_reason = 'fetch')
+                 AND (julianday('now') - julianday(disabled_at)) * 1440 >= ?1)
+               OR (disable_reason IN ('send', 'outbox_full') AND ?3 = 1
+                 AND (julianday('now') - julianday(disabled_at)) * 1440 >= ?2)
+             )"#;
+
+pub async fn has_due_send_auto_disabled(
+    db: &Db,
+    send_cooldown_minutes: i64,
+) -> anyhow::Result<bool> {
+    let found: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE active = 0 AND auto_disabled = 1 \
+         AND disabled_at IS NOT NULL AND disable_reason IN ('send', 'outbox_full') \
+         AND (julianday('now') - julianday(disabled_at)) * 1440 >= ?)",
     )
-    .bind(cooldown_hours)
-    .fetch_all(&mut *tx)
+    .bind(send_cooldown_minutes)
+    .fetch_one(db)
     .await?;
+    Ok(found != 0)
+}
+
+pub async fn reenable_due_auto_disabled(
+    db: &Db,
+    fetch_cooldown_minutes: i64,
+    send_cooldown_minutes: i64,
+    allow_send_heal: bool,
+) -> anyhow::Result<u64> {
+    let mut tx = db.begin().await?;
+    let send_heal: i64 = if allow_send_heal { 1 } else { 0 };
+    let select =
+        format!("SELECT chat_id, feed_url FROM subscriptions WHERE {AUTO_DISABLED_DUE_PREDICATE}");
+    let due: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(select))
+        .bind(fetch_cooldown_minutes)
+        .bind(send_cooldown_minutes)
+        .bind(send_heal)
+        .fetch_all(&mut *tx)
+        .await?;
     for (chat_id, feed_url) in &due {
         for key in [
             setting_key::send_fail(chat_id, feed_url),
@@ -401,16 +452,17 @@ pub async fn reenable_due_auto_disabled(db: &Db, cooldown_hours: i64) -> anyhow:
                 .await?;
         }
     }
-    let res = sqlx::query(
-        r#"UPDATE subscriptions
-           SET active = 1, auto_disabled = 0, disabled_at = NULL, error_count = 0, last_error = NULL
-           WHERE active = 0 AND auto_disabled = 1
-             AND disabled_at IS NOT NULL
-             AND (julianday('now') - julianday(disabled_at)) * 24 >= ?"#,
-    )
-    .bind(cooldown_hours)
-    .execute(&mut *tx)
-    .await?;
+    let update = format!(
+        "UPDATE subscriptions
+           SET active = 1, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL, error_count = 0, last_error = NULL
+           WHERE {AUTO_DISABLED_DUE_PREDICATE}"
+    );
+    let res = sqlx::query(sqlx::AssertSqlSafe(update))
+        .bind(fetch_cooldown_minutes)
+        .bind(send_cooldown_minutes)
+        .bind(send_heal)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(res.rows_affected())
 }
@@ -419,7 +471,7 @@ pub async fn resume_all_subscriptions(db: &Db, chat_id: &str) -> anyhow::Result<
     let mut tx = db.begin().await?;
     let res = sqlx::query(
         r#"UPDATE subscriptions
-           SET active = 1, auto_disabled = 0, disabled_at = NULL, error_count = 0, last_error = NULL
+           SET active = 1, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL, error_count = 0, last_error = NULL
            WHERE chat_id = ? AND active = 0"#,
     )
     .bind(chat_id)

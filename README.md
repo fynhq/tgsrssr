@@ -65,7 +65,7 @@ TELOXIDE_TOKEN=xxx ADMIN_USER_IDS=123 ./tgsrssr
 
 | 命令 | 说明 |
 |---|---|
-| `/start` | 帮助 |
+| `/start` | 介绍与版本信息（同 `/about`） |
 | `/set [频道]` | 频道管理面板 |
 | `/list <频道>` | 查看频道订阅列表 |
 | `/sub <频道> <url...>` | 添加订阅（可一次多个） |
@@ -108,10 +108,10 @@ TELOXIDE_TOKEN=xxx ADMIN_USER_IDS=123 ./tgsrssr
 
 ## 可靠性与调度
 
-- 连续抓取失败达阈值（默认 20 次）自动停源并通知；每小时自愈检查，冷却 3 小时后恢复。
+- 连续抓取失败达阈值（默认 20 次）自动停源并通知；自愈任务每 5 分钟检查：抓取类停用冷却 3 小时后恢复，发送/队列满类停用冷却 15 分钟且 Bot API 可达时恢复。
 - Outbox 持久化重试：1 分钟→2 小时指数退避，72 小时放弃；支持分段/op 级续发。
-- 平台级健康监控：连续 2 轮全部源失败通知管理员，恢复后再次通知；媒体下载 5xx 重试（间隔 5 秒）、4xx 不重试，失败随条目最多重试 3 轮后降级发送。
-- 定时任务：抓取（默认 5 分钟，按源间隔）、outbox 重试（5 分钟）、自愈（每小时）、清理（每小时）。
+- 平台级健康监控：连续 2 轮全部源失败通知管理员，恢复后再次通知；平台限流（微博 403/429、X 429）触发平台级冷却（微博 15 分钟 / X 10 分钟），冷却期内跳过该平台源；媒体下载 5xx 重试（间隔 5 秒）、4xx 不重试，失败随条目跨轮重试至多 3 轮（含降级轮：前 2 轮失败顺延，第 3 轮仍失败即降级发送）。
+- 定时任务：抓取（默认 5 分钟，按源间隔）、outbox 重试、自愈与 pending-op sweep（各 5 分钟）、清理（每小时）。
 - 通知对象：频道属主（源停用、媒体失败/视频超限、入队/72h 放弃）、管理员（cookie 失效、平台异常与恢复）；Bot 被移出频道时软停用该频道并保留数据，重新添加后恢复（属主不变）。
 
 ## 配置参考（compose.yaml environment）
@@ -240,7 +240,7 @@ All commands are private-chat only; groups/channels are push targets. To push la
 
 | Command | Description |
 |---|---|
-| `/start` | Help |
+| `/start` | Intro and version info (same as `/about`) |
 | `/set [channel]` | Channel management panel |
 | `/list <channel>` | View channel subscription list |
 | `/sub <channel> <url...>` | Add subscriptions (multiple at once) |
@@ -283,10 +283,10 @@ Local RSSHub: SSRF protection rejects private/loopback addresses by default; add
 
 ## Reliability & Scheduling
 
-- A source is auto-disabled after consecutive failures (default 20) with a notice; the hourly self-heal job resumes it after a 3-hour cooldown.
+- A source is auto-disabled after consecutive fetch failures (default 20) with a notice; the self-heal job checks every 5 minutes: fetch disables resume after a 3-hour cooldown, while send/outbox-full disables resume after 15 minutes once the Bot API is reachable.
 - Persistent outbox retry: 1 min → 2 h exponential backoff, abandoned after 72 h; segment/op-level resumption.
-- Platform health monitoring: two consecutive all-source failure rounds notify the admin, and recovery notifies again; media downloads retry on 5xx (5 s interval) but not 4xx, and failed entries are retried up to 3 fetch rounds before being sent degraded.
-- Scheduled jobs: fetch (default 5 min, per-source interval), outbox retry (5 min), self-heal (hourly), cleanup (hourly).
+- Platform health monitoring: two consecutive all-source failure rounds notify the admin, and recovery notifies again; platform rate limits (Weibo 403/429, X 429) trigger a platform-wide cooldown (Weibo 15 min / X 10 min) that skips that platform's sources until it expires; media downloads retry on 5xx (5 s interval) but not 4xx; failed entries get up to 3 fetch rounds including the degrade round (rounds 1–2 defer, round 3 degrades on failure).
+- Scheduled jobs: fetch (default 5 min, per-source interval), outbox retry, self-heal, and pending-op sweep (5 min each), cleanup (hourly).
 - Notifications: channel owner (source disabled, media failure/oversized video, queued/72h abandoned) and admin (cookie expiry, platform errors/recovery); removing the bot from a channel soft-disables it and keeps its data, so re-adding restores the original owner and subscriptions.
 
 ## Configuration Reference (compose.yaml environment)

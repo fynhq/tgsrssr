@@ -23,6 +23,7 @@ const SENT_MESSAGES_MAX_ROWS: i64 = 5000;
 const MEDIA_DL_FAIL_TTL_DAYS: i64 = 7;
 const STALE_ZERO_TTL_DAYS: i64 = 14;
 const OUTBOX_MEDIA_LOST_TTL_DAYS: i64 = 7;
+const PLATFORM_COOLDOWN_TTL_DAYS: i64 = 7;
 
 async fn run_cleanup_tasks(config: &Config, db_pool: &Db, ctx: &str) {
     match outbox_protected_paths(db_pool).await {
@@ -341,6 +342,14 @@ pub async fn cleanup_database(db_pool: &Db) -> anyhow::Result<()> {
         db::trim_sent_messages(db_pool, SENT_MESSAGES_MAX_ROWS)
     })
     .await;
+    let r7 = step("platform_cooldown", || {
+        db::cleanup_stale_settings(
+            db_pool,
+            db::setting_key::PLATFORM_COOLDOWN_PREFIX,
+            PLATFORM_COOLDOWN_TTL_DAYS,
+        )
+    })
+    .await;
     info!(
         sent_entries_deleted = r1,
         file_id_cache_deleted = r2,
@@ -348,6 +357,7 @@ pub async fn cleanup_database(db_pool: &Db) -> anyhow::Result<()> {
         stale_zero_deleted = r4,
         outbox_media_lost_deleted = r5,
         sent_messages_trimmed = r6,
+        platform_cooldown_deleted = r7,
         "database cleanup done"
     );
     Ok(())

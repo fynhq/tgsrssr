@@ -35,7 +35,7 @@ use teloxide::prelude::*;
 use teloxide::types::{CallbackQuery, ChatMemberUpdated, Message, Update};
 use teloxide::utils::command::BotCommands;
 use tokio_cron_scheduler::{Job, JobScheduler};
-use tracing::{error, info};
+use tracing::{debug, error, info, warn};
 
 use commands::Command;
 use config::Config;
@@ -110,7 +110,6 @@ async fn main() -> anyhow::Result<()> {
         probe_bot = probe_bot.set_api_url(reqwest::Url::parse(api_url)?);
     }
     let bot_username = wait_for_bot_api(&probe_bot).await?;
-    drop(probe_bot);
 
     let state = AppState::new(cfg.clone(), db_pool.clone(), bot_username)?;
 
@@ -173,10 +172,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let mut sched = JobScheduler::new().await?;
-    scheduler::register_fetch_job(&sched, state.clone(), bot.clone()).await?;
-    scheduler::register_heal_job(&sched, state.clone()).await?;
+    scheduler::register_fetch_job(&sched, state.clone(), bot.clone(), probe_bot.clone()).await?;
+    scheduler::register_heal_job(&sched, state.clone(), probe_bot.clone()).await?;
     register_cleanup_job(&sched, state.clone()).await?;
-    scheduler::register_outbox_retry_job(&sched, state.clone(), bot.clone()).await?;
+    scheduler::register_outbox_retry_job(&sched, state.clone(), bot.clone(), probe_bot.clone())
+        .await?;
     register_pending_ops_sweep_job(&sched, state.clone(), bot.clone()).await?;
     sched.start().await?;
     info!("scheduler started");
@@ -227,6 +227,9 @@ fn build_bot_client(
     timeout: std::time::Duration,
 ) -> anyhow::Result<reqwest_bot::Client> {
     let builder = reqwest_bot::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(
+            config::HTTP_CONNECT_TIMEOUT_SECS,
+        ))
         .timeout(timeout)
         .pool_max_idle_per_host(2)
         .pool_idle_timeout(std::time::Duration::from_secs(30));
@@ -372,21 +375,46 @@ async fn handle_my_chat_member_update(
     callbacks::handle_my_chat_member(mcm, state).await
 }
 
+const BOT_API_RETRY_MAX_SECS: u64 = 30;
+
+fn startup_retry_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((2 * attempt as u64).min(BOT_API_RETRY_MAX_SECS))
+}
+
 async fn wait_for_bot_api(bot: &Bot) -> anyhow::Result<String> {
-    for attempt in 1..=30 {
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
         match bot.get_me().await {
             Ok(me) => {
                 let username = me.username.clone().unwrap_or_default();
                 info!(username = %username, "bot api ready");
                 return Ok(username);
             }
+            Err(e)
+                if matches!(
+                    e,
+                    teloxide::RequestError::Api(teloxide::ApiError::InvalidToken)
+                ) =>
+            {
+                anyhow::bail!("Bot API rejected the token (invalid token): {}", e);
+            }
             Err(e) => {
-                info!(attempt = attempt, error = %e, "bot api not ready, retrying");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let delay = startup_retry_delay(attempt);
+                if attempt <= 3 || attempt.is_multiple_of(10) {
+                    warn!(
+                        attempt = attempt,
+                        delay_secs = delay.as_secs(),
+                        error = %e,
+                        "bot api not ready, retrying"
+                    );
+                } else {
+                    debug!(attempt = attempt, error = %e, "bot api not ready, retrying");
+                }
+                tokio::time::sleep(delay).await;
             }
         }
     }
-    anyhow::bail!("Bot API not reachable after 30 attempts");
 }
 
 const CLEANUP_INTERVAL_MINUTES: u64 = 60;
@@ -603,6 +631,14 @@ mod tests {
             .no_proxy()
             .build()
             .expect("reqwest client builds with the installed provider");
+    }
+
+    #[test]
+    fn startup_retry_delay_backs_off_and_caps() {
+        assert_eq!(startup_retry_delay(1).as_secs(), 2);
+        assert_eq!(startup_retry_delay(5).as_secs(), 10);
+        assert_eq!(startup_retry_delay(15).as_secs(), 30);
+        assert_eq!(startup_retry_delay(u32::MAX).as_secs(), 30);
     }
 
     #[test]

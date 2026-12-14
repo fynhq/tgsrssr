@@ -47,11 +47,13 @@ pub mod setting_key {
     pub const COOKIE_EXPIRED_NOTIFIED_PREFIX: &str = "cookie_expired_notified:";
     pub const PLATFORM_HEALTH_PREFIX: &str = "platform_health:";
     pub const PLATFORM_STREAK_PREFIX: &str = "platform_streak:";
+    pub const PLATFORM_COOLDOWN_PREFIX: &str = "platform_cooldown:";
     pub const MEDIA_DL_FAIL_PREFIX: &str = "media_dl_fail:";
     pub const AUTO_DISABLE_NOTIFIED_PREFIX: &str = "auto_disable_notified:";
     pub const STALE_ZERO_PREFIX: &str = "stale_zero:";
     pub const OUTBOX_MEDIA_LOST_PREFIX: &str = "outbox_media_lost:";
     pub const SEND_FAIL_PREFIX: &str = "send_fail:";
+    pub const MIGRATION_TELEGRAM_ENTRY_IDS_V1: &str = "migration:telegram_entry_ids_v1";
 
     pub fn cookie(platform: &str) -> String {
         format!("{}{}", COOKIE_PREFIX, platform)
@@ -64,6 +66,9 @@ pub mod setting_key {
     }
     pub fn platform_streak(platform: &str) -> String {
         format!("{}{}", PLATFORM_STREAK_PREFIX, platform)
+    }
+    pub fn platform_cooldown(platform: &str) -> String {
+        format!("{}{}", PLATFORM_COOLDOWN_PREFIX, platform)
     }
     pub fn media_dl_fail_prefix(chat_id: &str, feed_url: &str) -> String {
         format!(
@@ -179,6 +184,12 @@ pub(crate) fn restrict_permissions(path: &Path, is_dir: bool) {
 }
 
 pub async fn normalize_telegram_entry_ids(db: &Db) -> anyhow::Result<u64> {
+    if get_setting(db, setting_key::MIGRATION_TELEGRAM_ENTRY_IDS_V1)
+        .await?
+        .is_some()
+    {
+        return Ok(0);
+    }
     let mut moved = 0u64;
     for table in ["sent_entries", "outbox", "sent_messages"] {
         let update = format!(
@@ -198,6 +209,7 @@ pub async fn normalize_telegram_entry_ids(db: &Db) -> anyhow::Result<u64> {
             .execute(db)
             .await?;
     }
+    set_setting(db, setting_key::MIGRATION_TELEGRAM_ENTRY_IDS_V1, "1").await?;
     Ok(moved)
 }
 
@@ -372,6 +384,34 @@ mod tests {
         .unwrap();
         assert_eq!(ids, vec!["10", "11", "9"]);
         assert_eq!(normalize_telegram_entry_ids(&pool).await.unwrap(), 0);
+        sqlx::query(
+            "INSERT INTO sent_entries (chat_id, feed_url, entry_id) VALUES ('1', ?, 'chan/12')",
+        )
+        .bind(feed)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(normalize_telegram_entry_ids(&pool).await.unwrap(), 0);
+        let legacy: Option<String> =
+            sqlx::query_scalar("SELECT entry_id FROM sent_entries WHERE entry_id = 'chan/12'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            legacy.as_deref(),
+            Some("chan/12"),
+            "completed migration marker must skip later scans"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_setting_i64_defaults_missing_and_invalid_to_zero() {
+        let pool = test_pool().await;
+        assert_eq!(get_setting_i64(&pool, "missing").await.unwrap(), 0);
+        set_setting(&pool, "bad", "abc").await.unwrap();
+        assert_eq!(get_setting_i64(&pool, "bad").await.unwrap(), 0);
+        set_setting(&pool, "good", "42").await.unwrap();
+        assert_eq!(get_setting_i64(&pool, "good").await.unwrap(), 42);
     }
 
     #[tokio::test]
@@ -1143,6 +1183,24 @@ mod tests {
         .unwrap();
     }
 
+    async fn insert_disabled_sub(
+        pool: &Db,
+        feed_url: &str,
+        reason: Option<&str>,
+        minutes_ago: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO subscriptions (chat_id, feed_url, active, auto_disabled, disabled_at, disable_reason) \
+             VALUES ('1', ?, 0, 1, datetime('now', ?), ?)",
+        )
+        .bind(feed_url)
+        .bind(format!("-{} minutes", minutes_ago))
+        .bind(reason)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn subscription_quota_helpers_scope_by_chat_and_owner() {
         let pool = test_pool().await;
@@ -1234,9 +1292,163 @@ mod tests {
         set_setting(&pool, &send_fail, "1").await.unwrap();
         set_setting(&pool, &notified, "1").await.unwrap();
 
-        assert_eq!(reenable_due_auto_disabled(&pool, 3).await.unwrap(), 1);
+        assert_eq!(
+            reenable_due_auto_disabled(&pool, 180, 15, false)
+                .await
+                .unwrap(),
+            1
+        );
         assert!(get_setting(&pool, &send_fail).await.unwrap().is_none());
         assert!(get_setting(&pool, &notified).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn auto_heal_uses_reason_specific_cooldowns_and_send_probe_gate() {
+        let pool = test_pool().await;
+        insert_chat(&pool, "1", "7", 1).await;
+        insert_disabled_sub(&pool, "https://example.com/fetch-old", Some("fetch"), 200).await;
+        insert_disabled_sub(&pool, "https://example.com/fetch-recent", Some("fetch"), 60).await;
+        insert_disabled_sub(&pool, "https://example.com/legacy-null", None, 200).await;
+        insert_disabled_sub(&pool, "https://example.com/send-old", Some("send"), 20).await;
+        insert_disabled_sub(
+            &pool,
+            "https://example.com/outbox-old",
+            Some("outbox_full"),
+            20,
+        )
+        .await;
+        insert_disabled_sub(&pool, "https://example.com/send-recent", Some("send"), 5).await;
+
+        assert!(has_due_send_auto_disabled(&pool, 15).await.unwrap());
+        assert!(!has_due_send_auto_disabled(&pool, 60).await.unwrap());
+
+        assert_eq!(
+            reenable_due_auto_disabled(&pool, 180, 15, false)
+                .await
+                .unwrap(),
+            2
+        );
+        let still_disabled = |pool| async move {
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT feed_url, disable_reason FROM subscriptions \
+                 WHERE active = 0 AND auto_disabled = 1 ORDER BY feed_url",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            rows
+        };
+        assert_eq!(
+            still_disabled(pool.clone()).await,
+            vec![
+                (
+                    "https://example.com/fetch-recent".to_string(),
+                    Some("fetch".to_string())
+                ),
+                (
+                    "https://example.com/outbox-old".to_string(),
+                    Some("outbox_full".to_string())
+                ),
+                (
+                    "https://example.com/send-old".to_string(),
+                    Some("send".to_string())
+                ),
+                (
+                    "https://example.com/send-recent".to_string(),
+                    Some("send".to_string())
+                ),
+            ]
+        );
+
+        assert_eq!(
+            reenable_due_auto_disabled(&pool, 180, 15, true)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            still_disabled(pool.clone()).await,
+            vec![
+                (
+                    "https://example.com/fetch-recent".to_string(),
+                    Some("fetch".to_string())
+                ),
+                (
+                    "https://example.com/send-recent".to_string(),
+                    Some("send".to_string())
+                ),
+            ]
+        );
+        let (active, reason): (i64, Option<String>) =
+            sqlx::query_as("SELECT active, disable_reason FROM subscriptions WHERE feed_url = ?")
+                .bind("https://example.com/outbox-old")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((active, reason), (1, None));
+    }
+
+    #[tokio::test]
+    async fn auto_disable_records_reason_and_reenable_paths_clear_it() {
+        let pool = test_pool().await;
+        insert_chat(&pool, "1", "7", 1).await;
+        insert_sub(&pool, "1", "https://example.com/a", None).await;
+        insert_sub(&pool, "1", "https://example.com/b", None).await;
+        let sub_id = |feed: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT id FROM subscriptions WHERE feed_url = ?")
+                    .bind(feed)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        let id_a = sub_id("https://example.com/a").await;
+        let id_b = sub_id("https://example.com/b").await;
+
+        assert!(auto_disable_subscription(&pool, id_a, DisableReason::Send)
+            .await
+            .unwrap());
+        assert!(
+            !auto_disable_subscription(&pool, id_a, DisableReason::Fetch)
+                .await
+                .unwrap()
+        );
+        let (active, auto_disabled, reason): (i64, i64, Option<String>) = sqlx::query_as(
+            "SELECT active, auto_disabled, disable_reason FROM subscriptions WHERE id = ?",
+        )
+        .bind(id_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (active, auto_disabled, reason.as_deref()),
+            (0, 1, Some("send"))
+        );
+
+        assert!(set_subscription_active(&pool, id_a, "1", true)
+            .await
+            .unwrap());
+        let (active, reason): (i64, Option<String>) =
+            sqlx::query_as("SELECT active, disable_reason FROM subscriptions WHERE id = ?")
+                .bind(id_a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((active, reason), (1, None));
+
+        assert!(auto_disable_subscription(&pool, id_b, DisableReason::Fetch)
+            .await
+            .unwrap());
+        assert_eq!(resume_all_subscriptions(&pool, "1").await.unwrap(), 1);
+        let (active, reason): (i64, Option<String>) =
+            sqlx::query_as("SELECT active, disable_reason FROM subscriptions WHERE id = ?")
+                .bind(id_b)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((active, reason), (1, None));
     }
 
     #[tokio::test]

@@ -29,9 +29,9 @@ static RE_ENTITY_REF: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^&(?:[a-zA-Z][a-zA-Z0-9]{1,31}|#[1-9][0-9]{0,6}|#[xX][0-9a-fA-F]{1,6});")
         .unwrap()
 });
-static RE_BQ_OPEN_TAG: LazyLock<regex::Regex> =
+pub(crate) static RE_BQ_OPEN_TAG: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)<blockquote\b[^>]*>").unwrap());
-static RE_BQ_CLOSE_TAG: LazyLock<regex::Regex> =
+pub(crate) static RE_BQ_CLOSE_TAG: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)</blockquote\s*>").unwrap());
 static RE_PRE_CLOSE_TAG: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)</pre\s*>").unwrap());
@@ -560,10 +560,8 @@ pub fn split_html(text: &str, limit: usize) -> Vec<String> {
                     std::sync::LazyLock::new(|| {
                         regex::Regex::new(r"(?is)<pre\b[^>]*><code\b[^>]*>").unwrap()
                     });
-                static RE_PRE_BARE: std::sync::LazyLock<regex::Regex> =
-                    std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)<pre\b[^>]*>").unwrap());
                 let code_match = RE_PRE_OPEN.find(para.as_str());
-                let bare_match = RE_PRE_BARE.find(para.as_str());
+                let bare_match = RE_PRE_TAG_OPEN.find(para.as_str());
                 let open_match = code_match.as_ref().or(bare_match.as_ref());
                 let (open_tag, close_tag) = if let Some(m) = code_match.as_ref() {
                     (m.as_str().to_string(), "</code></pre>".to_string())
@@ -587,7 +585,7 @@ pub fn split_html(text: &str, limit: usize) -> Vec<String> {
                     let stripped = if code_match.is_some() {
                         RE_PRE_OPEN.replace_all(block, "").to_string()
                     } else {
-                        RE_PRE_BARE.replace_all(block, "").to_string()
+                        RE_PRE_TAG_OPEN.replace_all(block, "").to_string()
                     };
                     stripped.replace(&close_tag, "")
                 };

@@ -196,7 +196,10 @@ pub async fn fetch_telegram_channel(
         }
         if !status.is_success() {
             if page == 0 {
-                anyhow::bail!("Telegram channel preview HTTP {}", status);
+                return Err(crate::fetcher::http_status_error(
+                    status,
+                    format!("Telegram channel preview HTTP {}", status),
+                ));
             }
             tracing::warn!(channel = %channel, status = %status, "telegram page HTTP error; stopping pagination");
             break;

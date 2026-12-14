@@ -9,6 +9,13 @@ pub async fn get_setting(db: &Db, key: &str) -> anyhow::Result<Option<String>> {
     Ok(row.map(|r| r.get::<String, _>("value")))
 }
 
+pub async fn get_setting_i64(db: &Db, key: &str) -> anyhow::Result<i64> {
+    Ok(get_setting(db, key)
+        .await?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0))
+}
+
 pub async fn set_setting(db: &Db, key: &str, value: &str) -> anyhow::Result<()> {
     sqlx::query(
         r#"INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, datetime('now'))

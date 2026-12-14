@@ -186,7 +186,10 @@ pub async fn fetch_weibo_user(
         return Err(crate::platforms::rate_limited("Weibo", 429));
     }
     if !status.is_success() {
-        anyhow::bail!("weibo HTTP {}", status);
+        return Err(crate::fetcher::http_status_error(
+            status,
+            format!("weibo HTTP {}", status),
+        ));
     }
 
     let json: Value = crate::fetcher::read_json_capped(resp, "weibo getIndex").await?;

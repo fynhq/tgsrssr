@@ -5,7 +5,9 @@ use anyhow::Context;
 use feed_rs::model::Entry;
 use url::Url;
 
-use crate::htmltext::{trim_url_tail, truncate_text, unescape_html, RE_TAG};
+use crate::htmltext::{
+    trim_url_tail, truncate_text, unescape_html, RE_BQ_CLOSE_TAG, RE_BQ_OPEN_TAG, RE_TAG,
+};
 use crate::i18n::{self, Lang};
 use crate::state::AppState;
 
@@ -49,10 +51,6 @@ pub static RE_BLOCK_CLOSE: LazyLock<regex::Regex> = LazyLock::new(|| {
 });
 static RE_HTML_COMMENT: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?is)<!--.*?-->").unwrap());
-static RE_BLOCKQUOTE_OPEN: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)<blockquote\b[^>]*>").unwrap());
-static RE_BLOCKQUOTE_CLOSE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)</blockquote\s*>").unwrap());
 static RE_ANCHOR: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?is)<a\b[^>]*?href\s*=\s*["']([^"']*)["'][^>]*>(.*?)</a>"#).unwrap()
 });
@@ -234,6 +232,27 @@ fn normalize_plain_feed_url(url: &str) -> String {
 
 pub const MAX_BODY_BYTES: u64 = 20 * 1024 * 1024;
 
+#[derive(Debug)]
+pub(crate) struct HttpStatusError {
+    pub(crate) status: u16,
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+pub(crate) fn http_status_error(status: reqwest::StatusCode, message: String) -> anyhow::Error {
+    anyhow::Error::new(HttpStatusError {
+        status: status.as_u16(),
+        message,
+    })
+}
+
 pub const MAX_ENTRIES_PER_FEED: usize = 500;
 
 pub async fn read_body_capped(resp: reqwest::Response, ctx: &str) -> anyhow::Result<Vec<u8>> {
@@ -319,7 +338,11 @@ pub async fn fetch_feed(
     }
 
     if !resp.status().is_success() {
-        anyhow::bail!("HTTP {} for {}", resp.status(), feed_url);
+        let status = resp.status();
+        return Err(http_status_error(
+            status,
+            format!("HTTP {} for {}", status, feed_url),
+        ));
     }
 
     let http_etag = resp
@@ -609,8 +632,8 @@ pub(crate) fn html_to_telegram_html_with(html: &str, table_mode: TableMode) -> S
     replace_cow!(s, RE_SOURCE, "");
     replace_cow!(s, RE_VIDEO_FALLBACK_TEXT, "");
 
-    replace_cow!(s, RE_BLOCKQUOTE_OPEN, "\u{FFFE}BQO\u{FFFE}");
-    replace_cow!(s, RE_BLOCKQUOTE_CLOSE, "\u{FFFE}BQC\u{FFFE}");
+    replace_cow!(s, RE_BQ_OPEN_TAG, "\u{FFFE}BQO\u{FFFE}");
+    replace_cow!(s, RE_BQ_CLOSE_TAG, "\u{FFFE}BQC\u{FFFE}");
 
     let mut links: Vec<(String, String)> = Vec::new();
     let mut buf = String::new();

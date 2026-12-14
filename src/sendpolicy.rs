@@ -26,16 +26,6 @@ pub fn flood_retry_secs(err_str: &str) -> Option<u64> {
         .map(|caps| caps[1].parse().unwrap_or(5).min(300))
 }
 
-// Timeouts/resets/5xx are ambiguous: never retry inline, the message may already have been delivered.
-pub fn is_net_error(err_str: &str) -> bool {
-    let err_str = mask_urls(err_str);
-    (err_str.contains("error sending request")
-        || err_str.contains("connection")
-        || err_str.contains("dns resolve failed"))
-        && !err_str.contains("timeout")
-        && !err_str.contains("timed out")
-}
-
 pub fn error_chain_string(err: &(dyn std::error::Error + 'static)) -> String {
     let mut out = err.to_string();
     let mut source = err.source();
@@ -45,16 +35,6 @@ pub fn error_chain_string(err: &(dyn std::error::Error + 'static)) -> String {
         source = e.source();
     }
     out
-}
-
-pub fn is_permanent_chat_error(err_str: &str) -> bool {
-    let lower = mask_urls(err_str).to_lowercase();
-    lower.contains("chat not found")
-        || lower.contains("bot was kicked")
-        || lower.contains("bot is not a member")
-        || lower.contains("not enough rights")
-        || lower.contains("chat_write_forbidden")
-        || lower.contains("have no rights to send")
 }
 
 pub fn is_send_retryable_error(err_str: &str) -> bool {
@@ -150,6 +130,11 @@ pub fn classify_send_error(err_str: &str) -> SendFailureClass {
         return SendFailureClass::Ambiguous;
     }
     SendFailureClass::Fatal
+}
+
+// Only deterministic send rejections count toward auto-disabling a source; transient/ambiguous failures rely on outbox retries.
+pub fn counts_toward_send_disable(err_str: &str) -> bool {
+    matches!(classify_send_error(err_str), SendFailureClass::Fatal)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -335,9 +320,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        classify_send_error, flood_retry_secs, is_ambiguous_send_error, is_explicitly_undelivered,
-        is_net_error, is_send_retryable_error, SendFailureClass, SendRetryAction, SendRetryPolicy,
-        SendRetryState,
+        classify_send_error, counts_toward_send_disable, flood_retry_secs, is_ambiguous_send_error,
+        is_explicitly_undelivered, is_send_retryable_error, SendFailureClass, SendRetryAction,
+        SendRetryPolicy, SendRetryState,
     };
 
     #[test]
@@ -576,13 +561,31 @@ mod tests {
     }
 
     #[test]
+    fn only_fatal_send_errors_count_toward_source_disable() {
+        for err in [
+            "Bad Request: chat not found (HTTP 400)",
+            "Forbidden: bot was kicked (HTTP 403)",
+            "Bad Request: message is too long (HTTP 400)",
+            "Unauthorized (HTTP 401)",
+        ] {
+            assert!(counts_toward_send_disable(err), "{err}");
+        }
+        for err in [
+            "tcp connect error: Connection refused (os error 111)",
+            "dns resolve failed: https://example.com",
+            "operation timed out",
+            "HTTP 500 Internal Server Error",
+            "Too Many Requests: retry after 5",
+            "Bad Request: wrong file identifier",
+            "Bad Request: can't parse entities",
+            "Bad Request: PHOTO_INVALID_DIMENSIONS",
+        ] {
+            assert!(!counts_toward_send_disable(err), "{err}");
+        }
+    }
+
+    #[test]
     fn url_contents_do_not_change_classification() {
-        assert!(is_net_error(
-            "error sending request for url (https://example.com/timeout)"
-        ));
-        assert!(!is_net_error(
-            "request failed: https://example.com/connection"
-        ));
         assert!(!is_explicitly_undelivered(
             "request failed: https://example.com/HTTP 400"
         ));
