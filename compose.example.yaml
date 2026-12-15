@@ -50,11 +50,11 @@ services:
 
       ## ===== 平台/网络拓扑（按部署环境调整）/ Platform & network topology =====
 
-      ## bot-api 容器内的共享媒体目录（富消息附件 file:// 直读；非空 +
-      ## BOT_API_URL 启用 2GB 上限）。默认即此值，仅当本地 bot-api 部署使用了
+      ## bot-api 容器内的共享媒体目录（富消息附件 file:// 直读；2GB 上限
+      ## 仅由 BOT_API_URL 启用）。默认即此值，仅当本地 bot-api 部署使用了
       ## 不同的容器内路径时才需取消注释并修改。
       ## Shared media directory inside the bot-api container (rich-message file://
-      ## attachments; non-empty + BOT_API_URL enables the 2GB cap). This is the
+      ## attachments; the 2GB cap is enabled by BOT_API_URL alone). This is the
       ## default; uncomment only if your local bot-api uses a different in-container
       ## path.
       # BOT_API_MEDIA_DIR: "/var/lib/telegram-bot-api-media"
