@@ -10,10 +10,10 @@ pub async fn get_setting(db: &Db, key: &str) -> anyhow::Result<Option<String>> {
 }
 
 pub async fn get_setting_i64(db: &Db, key: &str) -> anyhow::Result<i64> {
-    Ok(get_setting(db, key)
-        .await?
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0))
+    let Some(value) = get_setting(db, key).await? else {
+        return Ok(0);
+    };
+    Ok(value.parse().unwrap_or_default())
 }
 
 pub async fn set_setting(db: &Db, key: &str, value: &str) -> anyhow::Result<()> {
