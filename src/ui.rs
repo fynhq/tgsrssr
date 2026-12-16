@@ -314,15 +314,20 @@ pub(crate) async fn render_language_picker(
     target: PageTarget<'_>,
     lang: Lang,
 ) -> ResponseResult<()> {
-    let mut buttons: Vec<Vec<InlineKeyboardButton>> = Vec::new();
-    for option in Lang::ALL {
-        let label = option.label();
-        let mark = if option == lang { "✓ " } else { "" };
-        buttons.push(vec![InlineKeyboardButton::callback(
-            format!("{mark}{label}"),
-            wire::language(option.db_value()),
-        )]);
-    }
+    let mut buttons: Vec<Vec<InlineKeyboardButton>> = Lang::ALL
+        .chunks(2)
+        .map(|pair| {
+            pair.iter()
+                .map(|option| {
+                    let mark = if *option == lang { "✓ " } else { "" };
+                    InlineKeyboardButton::callback(
+                        format!("{mark}{}", option.label()),
+                        wire::language(option.db_value()),
+                    )
+                })
+                .collect()
+        })
+        .collect();
     buttons.push(back_close_row(lang, "back", wire::channel_list(0)));
     deliver(
         bot,
