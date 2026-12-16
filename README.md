@@ -4,7 +4,7 @@
 
 Periodically pushes new entries from RSS/Atom feeds to Telegram channels/groups, with **native fetching for Weibo, X (Twitter), and Telegram channels**. Includes rich media albums, content filtering, message reverse lookup, resumable sending, and persistent retries.
 
-**English** | [中文](doc/README.zh.md) | [Русский](doc/README.ru.md) | [Español](doc/README.es.md) | [日本語](doc/README.ja.md) | [한국어](doc/README.ko.md) | [Français](doc/README.fr.md) | [Português](doc/README.pt.md) | [Deutsch](doc/README.de.md)
+**English** | [中文](doc/README.zh.md) | [Русский](doc/README.ru.md) | [Español](doc/README.es.md) | [日本語](doc/README.ja.md) | [한국어](doc/README.ko.md) | [Français](doc/README.fr.md) | [Português](doc/README.pt.md) | [Deutsch](doc/README.de.md) | [العربية](doc/README.ar.md)
 
 ## Showcase
 
@@ -17,7 +17,7 @@ Example channels: [People's Daily](https://t.me/peoplesdailyzh) (Weibo), [Elon M
 - **Rich media pipeline**: mixed photo/video albums, GIF/document handling, oversized media → documents, file_id dedup, streaming downloads.
 - **Rich-message enhancement**: text over the single-message limit (about 4,094 visible chars), media posts over 1,024 characters, or more than 10 photos/videos (including image documents) are combined into one rich message, falling back to the split/album path on failure. Requires Android/iOS 12.8+, Desktop 6.9.2+, macOS 12.9+, and Web K builds from 2026-07-03 or later; older clients show an unsupported message.
 - **Multi-user + admin tiers**: one admin + whitelist; channel ownership by inviter; shared platform cookies.
-- **Lightweight deployment**: single Rust binary + SQLite, one-command Docker startup; about 35 MB resident memory and near-zero CPU; 9 UI languages: English, 中文, Русский, Español, 日本語, 한국어, Français, Português, Deutsch.
+- **Lightweight deployment**: single Rust binary + SQLite, one-command Docker startup; about 35 MB resident memory and near-zero CPU; 10 UI languages: English, 中文, Русский, Español, 日本語, 한국어, Français, Português, Deutsch, العربية.
 
 ## Quick Start
 

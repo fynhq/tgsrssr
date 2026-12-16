@@ -4,7 +4,7 @@
 
 Envia periodicamente novas entradas de feeds RSS/Atom para canais/grupos do Telegram, com **busca nativa para Weibo, X (Twitter) e canais do Telegram**. Inclui álbuns de mídia rica, filtragem de conteúdo, busca reversa de mensagens, envio retomável e novas tentativas persistentes.
 
-[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | **Português** | [Deutsch](README.de.md)
+[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | **Português** | [Deutsch](README.de.md) | [العربية](README.ar.md)
 
 ## Demonstração
 
@@ -17,7 +17,7 @@ Canais de exemplo: [People's Daily](https://t.me/peoplesdailyzh) (Weibo), [Elon 
 - **Pipeline de mídia rica**: álbuns mistos de fotos/vídeos, tratamento de GIF/documentos, mídia acima do limite → documentos, deduplicação por file_id, downloads em streaming.
 - **Aprimoramento de mensagens ricas**: texto acima do limite de uma única mensagem (cerca de 4.094 caracteres visíveis), publicações com mídia acima de 1.024 caracteres ou mais de 10 fotos/vídeos (incluindo documentos de imagem) são combinados em uma única mensagem rica, com fallback para o caminho de divisão/álbum em caso de falha. Requer Android/iOS 12.8+, Desktop 6.9.2+, macOS 12.9+ e builds K do Web a partir de 2026-07-03; clientes mais antigos exibem uma mensagem de não suporte.
 - **Multiusuário com níveis de administração**: um administrador + lista de permissões; posse do canal definida pelo convidador; cookies de plataforma compartilhados.
-- **Implantação leve**: único binário Rust + SQLite, inicialização do Docker com um comando; cerca de 35 MB de memória residente e CPU quase zero; 9 idiomas de interface: English, 中文, Русский, Español, 日本語, 한국어, Français, Português, Deutsch.
+- **Implantação leve**: único binário Rust + SQLite, inicialização do Docker com um comando; cerca de 35 MB de memória residente e CPU quase zero; 10 idiomas de interface: English, 中文, Русский, Español, 日本語, 한국어, Français, Português, Deutsch, العربية.
 
 ## Início rápido
 

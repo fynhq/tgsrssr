@@ -4,7 +4,7 @@
 
 RSS/Atom フィードの新着エントリを Telegram のチャンネル/グループに定期的に配信します。**Weibo、X (Twitter)、Telegram チャンネルのネイティブ取得**に対応。リッチメディアのアルバム、コンテンツフィルター、メッセージの逆引き、分割再開送信、永続的な再試行を備えています。
 
-[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Français](README.fr.md) | [Português](README.pt.md) | [Deutsch](README.de.md)
+[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Français](README.fr.md) | [Português](README.pt.md) | [Deutsch](README.de.md) | [العربية](README.ar.md)
 
 ## ショーケース
 
@@ -17,7 +17,7 @@ RSS/Atom フィードの新着エントリを Telegram のチャンネル/グル
 - **リッチメディアパイプライン**：写真/動画の混在アルバム、GIF/ドキュメントの扱い、サイズ超過メディアのドキュメント化、file_id による重複排除、ストリーミングダウンロード。
 - **リッチメッセージの拡張**：テキストが 1 メッセージの上限（可視文字数で約 4,094 文字）を超える場合、メディア付き投稿のテキストが 1,024 文字を超える場合、または写真/動画（画像ドキュメントを含む）が 10 件を超える場合は、1 つのリッチメッセージにまとめられます。失敗時は分割/アルバムの経路にフォールバックします。Android/iOS 12.8+、Desktop 6.9.2+、macOS 12.9+、および 2026-07-03 以降にビルドされた Web K が必要です。古いクライアントではサポートされていないメッセージとして表示されます。
 - **マルチユーザーと管理者階層**：管理者 1 名 + ホワイトリスト。チャンネルの所有権は招待者にひも付き、プラットフォームの cookie は共有されます。
-- **軽量なデプロイ**：Rust 単一バイナリ + SQLite、Docker でワンコマンド起動。常駐メモリは約 35 MB、CPU はほぼゼロ。UI は 9 言語：English、中文、Русский、Español、日本語、한국어、Français、Português、Deutsch。
+- **軽量なデプロイ**：Rust 単一バイナリ + SQLite、Docker でワンコマンド起動。常駐メモリは約 35 MB、CPU はほぼゼロ。UI は 10 言語：English、中文、Русский、Español、日本語、한국어、Français、Português、Deutsch、العربية。
 
 ## クイックスタート
 

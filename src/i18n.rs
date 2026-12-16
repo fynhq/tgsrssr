@@ -12,10 +12,11 @@ pub enum Lang {
     Fr,
     Pt,
     De,
+    Ar,
 }
 
 impl Lang {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Zh,
         Self::En,
         Self::Ru,
@@ -25,6 +26,7 @@ impl Lang {
         Self::Fr,
         Self::Pt,
         Self::De,
+        Self::Ar,
     ];
 
     pub fn from_language_code(code: Option<&str>) -> Self {
@@ -67,6 +69,7 @@ impl Lang {
             Lang::Fr => "fr",
             Lang::Pt => "pt",
             Lang::De => "de",
+            Lang::Ar => "ar",
         }
     }
 
@@ -93,6 +96,7 @@ impl Lang {
             Lang::Fr => include_str!("../locales/fr.conf"),
             Lang::Pt => include_str!("../locales/pt.conf"),
             Lang::De => include_str!("../locales/de.conf"),
+            Lang::Ar => include_str!("../locales/ar.conf"),
         }
     }
 
@@ -106,6 +110,7 @@ impl Lang {
         static FR: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
         static PT: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
         static DE: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+        static AR: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
         match self {
             Lang::Zh => ZH.get_or_init(|| parse(self.source())),
             Lang::En => EN.get_or_init(|| parse(self.source())),
@@ -116,6 +121,7 @@ impl Lang {
             Lang::Fr => FR.get_or_init(|| parse(self.source())),
             Lang::Pt => PT.get_or_init(|| parse(self.source())),
             Lang::De => DE.get_or_init(|| parse(self.source())),
+            Lang::Ar => AR.get_or_init(|| parse(self.source())),
         }
     }
 }
@@ -233,7 +239,8 @@ mod tests {
         assert_eq!(Lang::from_language_code(Some("pt-BR")), Lang::Pt);
         assert_eq!(Lang::from_language_code(Some("de")), Lang::De);
         assert_eq!(Lang::from_language_code(Some("de-DE")), Lang::De);
-        assert_eq!(Lang::from_language_code(Some("ar")), Lang::En);
+        assert_eq!(Lang::from_language_code(Some("ar")), Lang::Ar);
+        assert_eq!(Lang::from_language_code(Some("ar-SA")), Lang::Ar);
         assert_eq!(Lang::from_language_code(None), Lang::En);
     }
 
@@ -252,6 +259,7 @@ mod tests {
         assert_eq!(Lang::from_code("fr"), Some(Lang::Fr));
         assert_eq!(Lang::from_code("pt"), Some(Lang::Pt));
         assert_eq!(Lang::from_code("de"), Some(Lang::De));
+        assert_eq!(Lang::from_code("ar"), Some(Lang::Ar));
         assert_eq!(Lang::from_code("unknown"), None);
     }
 
@@ -289,6 +297,7 @@ mod tests {
         assert_eq!(Lang::Fr.label(), "Français");
         assert_eq!(Lang::Pt.label(), "Português");
         assert_eq!(Lang::De.label(), "Deutsch");
+        assert_eq!(Lang::Ar.label(), "العربية");
     }
 
     #[test]

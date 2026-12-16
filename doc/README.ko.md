@@ -4,7 +4,7 @@
 
 RSS/Atom 피드의 새 항목을 Telegram 채널/그룹으로 주기적으로 푸시하며, **웨이보, X (Twitter), Telegram 채널에 대한 네이티브 가져오기**를 지원합니다. 리치 미디어 앨범, 콘텐츠 필터링, 메시지 역조회, 이어보내기, 영구 재시도를 포함합니다.
 
-[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Français](README.fr.md) | [Português](README.pt.md) | [Deutsch](README.de.md)
+[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Français](README.fr.md) | [Português](README.pt.md) | [Deutsch](README.de.md) | [العربية](README.ar.md)
 
 ## 쇼케이스
 
@@ -17,7 +17,7 @@ RSS/Atom 피드의 새 항목을 Telegram 채널/그룹으로 주기적으로 �
 - **리치 미디어 파이프라인**: 사진/동영상 혼합 앨범, GIF/문서 처리, 용량 초과 미디어 → 문서, file_id 중복 제거, 스트리밍 다운로드.
 - **리치 메시지 강화**: 텍스트가 단일 메시지 한도(약 4,094 표시 문자)를 초과하거나, 미디어 게시물이 1,024자를 초과하거나, 사진/동영상(이미지 문서 포함)이 10개를 초과하면 하나의 리치 메시지로 합쳐지며, 실패 시 분할/앨범 방식으로 폴백합니다. Android/iOS 12.8+, Desktop 6.9.2+, macOS 12.9+, 2026-07-03 이후 빌드된 Web K 이상이 필요하며, 구형 클라이언트에는 지원되지 않는 메시지가 표시됩니다.
 - **다중 사용자 + 관리자 등급**: 관리자 1명 + 화이트리스트; 채널 소유권은 초대한 사람 기준; 플랫폼 cookie 공유.
-- **경량 배포**: Rust 단일 바이너리 + SQLite, Docker 명령 하나로 시작; 상주 메모리 약 35 MB, CPU 거의 0; UI 9개 언어: English, 中文, Русский, Español, 日本語, 한국어, Français, Português, Deutsch.
+- **경량 배포**: Rust 단일 바이너리 + SQLite, Docker 명령 하나로 시작; 상주 메모리 약 35 MB, CPU 거의 0; UI 10개 언어: English, 中文, Русский, Español, 日本語, 한국어, Français, Português, Deutsch, العربية.
 
 ## 빠른 시작
 

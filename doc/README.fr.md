@@ -4,7 +4,7 @@
 
 Pousse périodiquement les nouvelles entrées des flux RSS/Atom vers des canaux/groupes Telegram, avec une **récupération native pour Weibo, X (Twitter) et les canaux Telegram**. Inclut les albums multimédias enrichis, le filtrage de contenu, la recherche inversée de messages, l’envoi reprenable et les nouvelles tentatives persistantes.
 
-[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Français** | [Português](README.pt.md) | [Deutsch](README.de.md)
+[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Français** | [Português](README.pt.md) | [Deutsch](README.de.md) | [العربية](README.ar.md)
 
 ## Démonstration
 
@@ -17,7 +17,7 @@ Canaux d’exemple : [People's Daily](https://t.me/peoplesdailyzh) (Weibo), [Elo
 - **Pipeline multimédia enrichi** : albums mixtes photo/vidéo, gestion des GIF/documents, médias surdimensionnés → documents, dédoublonnage par file_id, téléchargements en flux.
 - **Amélioration des messages enrichis** : les textes dépassant la limite d’un seul message (environ 4 094 caractères visibles), les publications avec média de plus de 1 024 caractères, ou plus de 10 photos/vidéos (y compris les documents image) sont regroupés en un seul message enrichi, avec repli sur le découpage/album en cas d’échec. Nécessite Android/iOS 12.8+, Desktop 6.9.2+, macOS 12.9+ et les builds Web K du 2026-07-03 ou plus récents ; les clients plus anciens affichent un message d’incompatibilité.
 - **Multi-utilisateurs + niveaux d’administration** : un administrateur + une liste blanche ; la propriété d’un canal revient à son inviteur ; cookies de plateforme partagés.
-- **Déploiement léger** : un seul binaire Rust + SQLite, démarrage Docker en une commande ; environ 35 MB de mémoire résidente et un CPU quasi nul ; 9 langues d’interface : English, 中文, Русский, Español, 日本語, 한국어, Français, Português, Deutsch.
+- **Déploiement léger** : un seul binaire Rust + SQLite, démarrage Docker en une commande ; environ 35 MB de mémoire résidente et un CPU quasi nul ; 10 langues d’interface : English, 中文, Русский, Español, 日本語, 한국어, Français, Português, Deutsch, العربية.
 
 ## Démarrage rapide
 
