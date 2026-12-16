@@ -399,7 +399,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-// Sniff container bytes before ffmpeg; an HLS playlist served as .mp4 could make ffmpeg fetch arbitrary URIs.
+// Sniff container bytes before ffmpeg; returns the ffmpeg demuxer name so the input can be pinned with `-f`.
 fn detect_video_container(head: &[u8]) -> Option<&'static str> {
     if head.len() >= 8 {
         let box_type = &head[4..8];
@@ -437,7 +437,7 @@ fn detect_video_container(head: &[u8]) -> Option<&'static str> {
         }
     }
     if head.starts_with(b"\x1A\x45\xDF\xA3") {
-        return Some("mkv");
+        return Some("matroska");
     }
     if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"AVI " {
         return Some("avi");
@@ -452,7 +452,7 @@ fn detect_video_container(head: &[u8]) -> Option<&'static str> {
         return Some("ogg");
     }
     if head.len() >= 189 && head[0] == 0x47 && head[188] == 0x47 {
-        return Some("ts");
+        return Some("mpegts");
     }
     None
 }
@@ -1312,11 +1312,15 @@ pub fn thumb_pixels_allowed(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && (width as u64).saturating_mul(height as u64) <= MAX_THUMB_PIXELS
 }
 
+pub fn clamp_duration(secs: u32) -> i32 {
+    secs.min(65535) as i32
+}
+
 pub fn image_goes_to_doc(size: u64, width: u32, height: u32, aspect_threshold: f64) -> bool {
     if size > MAX_PHOTO_BYTES {
         return true;
     }
-    if width + height > 10000 {
+    if width.saturating_add(height) > 10000 {
         return true;
     }
     if width > 0 && height > 0 {
@@ -1750,6 +1754,22 @@ mod tests {
     }
 
     #[test]
+    fn goes_to_doc_huge_dimensions_do_not_overflow() {
+        assert!(image_goes_to_doc(1024, u32::MAX, 1, 8.0));
+        assert!(image_goes_to_doc(1024, 1, u32::MAX, 8.0));
+        assert!(image_goes_to_doc(1024, u32::MAX, u32::MAX, 8.0));
+    }
+
+    #[test]
+    fn clamp_duration_caps_at_telegram_limit() {
+        assert_eq!(clamp_duration(0), 0);
+        assert_eq!(clamp_duration(61), 61);
+        assert_eq!(clamp_duration(65535), 65535);
+        assert_eq!(clamp_duration(65536), 65535);
+        assert_eq!(clamp_duration(u32::MAX), 65535);
+    }
+
+    #[test]
     fn goes_to_doc_extreme_aspect() {
         assert!(image_goes_to_doc(1024, 100, 900, 8.0));
     }
@@ -1890,7 +1910,10 @@ mod tests {
             detect_video_container(b"\0\0\0\x18ftypisom\0\0\0\0"),
             Some("mp4")
         );
-        assert_eq!(detect_video_container(b"\x1a\x45\xdf\xa3rest"), Some("mkv"));
+        assert_eq!(
+            detect_video_container(b"\x1a\x45\xdf\xa3rest"),
+            Some("matroska")
+        );
         assert_eq!(detect_video_container(b"RIFF\0\0\0\0AVI LIST"), Some("avi"));
         assert_eq!(detect_video_container(b"FLV\x01rest"), Some("flv"));
         assert_eq!(
@@ -1902,7 +1925,7 @@ mod tests {
         let mut ts = vec![0u8; 400];
         ts[0] = 0x47;
         ts[188] = 0x47;
-        assert_eq!(detect_video_container(&ts), Some("ts"));
+        assert_eq!(detect_video_container(&ts), Some("mpegts"));
 
         assert_eq!(detect_video_container(b"#EXTM3U\n#EXT-X-VERSION:3\n"), None);
         assert_eq!(detect_video_container(b"<html>blocked</html>"), None);

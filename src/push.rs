@@ -699,6 +699,32 @@ struct TailDelivery {
     first_doc: Option<Message>,
     caption_delivered: bool,
     media_failed: bool,
+    // A caption carrier failed ambiguously before anything was delivered; never replay the entry.
+    carrier_uncertain: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CarrierGate {
+    Proceed,
+    MissingUndelivered,
+    MissingUncertain,
+}
+
+// An undelivered caption whose carrier failed ambiguously must not be replayed through outbox.
+fn final_carrier_gate(
+    caption_delivered: bool,
+    has_carrier: bool,
+    has_carrier_sources: bool,
+    carrier_uncertain: bool,
+) -> CarrierGate {
+    if caption_delivered || has_carrier || !has_carrier_sources {
+        return CarrierGate::Proceed;
+    }
+    if carrier_uncertain {
+        CarrierGate::MissingUncertain
+    } else {
+        CarrierGate::MissingUndelivered
+    }
 }
 
 impl TailDelivery {
@@ -708,6 +734,7 @@ impl TailDelivery {
             first_doc: None,
             caption_delivered,
             media_failed,
+            carrier_uncertain: false,
         }
     }
 
@@ -735,7 +762,9 @@ impl TailDelivery {
             return;
         }
         let reply_to = self.reply_to();
-        let cap = if self.has_carrier() { "" } else { caption };
+        let carries_caption =
+            !self.caption_delivered && !self.has_carrier() && !self.carrier_uncertain;
+        let cap = if carries_caption { caption } else { "" };
 
         if group {
             match send_doc_group(bot, db, chat_id, docs, cap, reply_to).await {
@@ -753,6 +782,9 @@ impl TailDelivery {
                         );
                         if let Some(first) = delivered.first() {
                             self.first_doc = Some(first.clone());
+                        }
+                        if carries_caption && delivered.is_empty() {
+                            self.carrier_uncertain = true;
                         }
                         self.media_failed = true;
                         return;
@@ -832,7 +864,8 @@ impl TailDelivery {
         if rt_photos.is_empty() {
             return;
         }
-        let rt_is_sole_carrier = !self.has_carrier();
+        let rt_is_sole_carrier =
+            !self.caption_delivered && !self.has_carrier() && !self.carrier_uncertain;
         let rt_caption = if rt_is_sole_carrier { caption } else { "" };
         let rt_reply_to = self.reply_to();
         let rt_ops = build_rich_ops(rt_photos, &[], &[]);
@@ -864,6 +897,10 @@ impl TailDelivery {
                     "retweet inline images send failed"
                 );
                 self.media_failed = true;
+                if rt_is_sole_carrier && sent == 0 && crate::sendpolicy::is_ambiguous_send_error(&e)
+                {
+                    self.carrier_uncertain = true;
+                }
                 if rt_is_sole_carrier && sent > 0 {
                     self.caption_delivered = true;
                     if self.anchor.is_none() {
@@ -883,8 +920,13 @@ impl TailDelivery {
         if chunks.is_empty() {
             return Ok(());
         }
-        // Overflow is caption continuation: without a delivered carrier it must wait for outbox retry.
+        // Overflow is caption continuation: without a delivered carrier it must wait for outbox retry,
+        // unless the only carrier failed ambiguously (then the entry is already uncertain).
         if !self.caption_delivered && !self.has_carrier() {
+            if self.carrier_uncertain {
+                self.media_failed = true;
+                return Ok(());
+            }
             anyhow::bail!("overflow text has no delivered caption carrier");
         }
         let reply_to = self.reply_to();
@@ -1233,11 +1275,26 @@ pub async fn send_entry_with_media(
         tail.send_overflow(bot, chat_id, &overflow_chunks).await?;
     }
 
-    if !tail.caption_delivered && !tail.has_carrier() && (!docs.is_empty() || !rt_photos.is_empty())
-    {
-        return Err(anyhow::anyhow!(
-            "all caption carriers (documents/retweet images) failed to send; caption undelivered"
-        ));
+    match final_carrier_gate(
+        tail.caption_delivered,
+        tail.has_carrier(),
+        !docs.is_empty() || !rt_photos.is_empty(),
+        tail.carrier_uncertain,
+    ) {
+        CarrierGate::Proceed => {}
+        CarrierGate::MissingUncertain => {
+            tracing::warn!(
+                chat_id = chat_id,
+                entry_id = %fetcher::entry_id(entry),
+                "caption carrier outcome uncertain; not retrying through outbox"
+            );
+            return Ok(tail.into_outcome(entry, false, false, true));
+        }
+        CarrierGate::MissingUndelivered => {
+            return Err(anyhow::anyhow!(
+                "all caption carriers (documents/retweet images) failed to send; caption undelivered"
+            ));
+        }
     }
 
     tail.send_poll(bot, chat_id, meta).await;
@@ -1654,7 +1711,7 @@ async fn send_op(
                     }
                     req = req.supports_streaming();
                     if let Some(d) = v.duration_secs {
-                        req = req.duration(d as i32);
+                        req = req.duration(crate::media::clamp_duration(d));
                     }
                     if attach_thumb {
                         if let Some(tp) = &v.thumb_path {
@@ -1710,7 +1767,7 @@ async fn send_op(
                         if m.kind == MediaKind::Video {
                             media = media.supports_streaming();
                             if let Some(d) = m.duration_secs {
-                                media = media.duration(d.min(65535) as i32);
+                                media = media.duration(crate::media::clamp_duration(d));
                             }
                             if attach_thumb {
                                 if let Some(tp) = &m.thumb_path {
@@ -2005,6 +2062,35 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "overflow text has no delivered caption carrier"
+        );
+    }
+
+    #[tokio::test]
+    async fn overflow_with_uncertain_carrier_is_not_retried() {
+        let bot = vaegram::Client::offline();
+        let mut tail = TailDelivery::new(None, false, false);
+        tail.carrier_uncertain = true;
+
+        assert!(tail
+            .send_overflow(&bot, 1, &["overflow".to_string()])
+            .await
+            .is_ok());
+        assert!(tail.media_failed);
+    }
+
+    #[test]
+    fn final_carrier_gate_distinguishes_uncertain_from_undelivered() {
+        use CarrierGate::*;
+        assert_eq!(final_carrier_gate(true, false, true, false), Proceed);
+        assert_eq!(final_carrier_gate(false, true, true, true), Proceed);
+        assert_eq!(final_carrier_gate(false, false, false, true), Proceed);
+        assert_eq!(
+            final_carrier_gate(false, false, true, false),
+            MissingUndelivered
+        );
+        assert_eq!(
+            final_carrier_gate(false, false, true, true),
+            MissingUncertain
         );
     }
 

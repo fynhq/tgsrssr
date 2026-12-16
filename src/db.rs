@@ -23,6 +23,14 @@ pub use subs::*;
 
 pub type Db = SqlitePool;
 
+// Read-then-write transactions need the write lock up front; a deferred BEGIN fails instantly with
+// SQLITE_BUSY_SNAPSHOT in WAL mode when another connection commits between the read and the write.
+pub(crate) async fn begin_write(
+    db: &Db,
+) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+    db.begin_with("BEGIN IMMEDIATE").await
+}
+
 pub(crate) fn push_delivery_owner_filter(
     qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
     alias: &str,
@@ -1508,5 +1516,94 @@ mod tests {
 
         let active = active_subscription_urls(&pool, &[7]).await.unwrap();
         assert_eq!(active, vec!["https://example.com/allowed"]);
+    }
+
+    async fn test_pool_file(path: &Path) -> Db {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    fn temp_db_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("tgsrssr_{tag}_{}.db", uuid::Uuid::new_v4()))
+    }
+
+    fn remove_db_files(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_read_then_write_hits_busy_snapshot_under_wal() {
+        let path = temp_db_path("busy_snapshot");
+        let pool = test_pool_file(&path).await;
+
+        let mut tx1 = pool.begin().await.unwrap();
+        let seen: Option<String> = sqlx::query_scalar("SELECT chat_id FROM chats LIMIT 1")
+            .fetch_optional(&mut *tx1)
+            .await
+            .unwrap();
+        assert!(seen.is_none());
+        insert_chat(&pool, "other", "1", 1).await;
+        let res = sqlx::query(
+            "INSERT INTO chats (chat_id, chat_type, added_by, enabled) VALUES ('late', 'channel', '1', 1)",
+        )
+        .execute(&mut *tx1)
+        .await;
+        assert!(
+            res.is_err(),
+            "deferred read-then-write must fail when another connection committed"
+        );
+        drop(tx1);
+        pool.close().await;
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn begin_write_serializes_concurrent_writers() {
+        let path = temp_db_path("begin_write");
+        let pool = test_pool_file(&path).await;
+
+        let mut tx1 = begin_write(&pool).await.unwrap();
+        let seen: Option<String> = sqlx::query_scalar("SELECT chat_id FROM chats LIMIT 1")
+            .fetch_optional(&mut *tx1)
+            .await
+            .unwrap();
+        assert!(seen.is_none());
+
+        let writer_pool = pool.clone();
+        let writer = tokio::spawn(async move { insert_chat(&writer_pool, "second", "1", 1).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        sqlx::query(
+            "INSERT INTO chats (chat_id, chat_type, added_by, enabled) VALUES ('first', 'channel', '1', 1)",
+        )
+        .execute(&mut *tx1)
+        .await
+        .unwrap();
+        tx1.commit().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("waiting writer must finish after the immediate transaction commits")
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chats")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        pool.close().await;
+        remove_db_files(&path);
     }
 }

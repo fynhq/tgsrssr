@@ -384,6 +384,14 @@ async fn run_fetch_cycle(state: &AppState, bot: &Client, probe_bot: &Client) -> 
                 {
                     warn!(platform = p, error = %e, "streak write failed");
                 }
+                // A full-success round proves the cookie works; clear a stale expired flag even
+                // when the platform never crossed the two-round down threshold.
+                if let Err(e) =
+                    db::set_setting(&state.db, &db::setting_key::cookie_expired_notified(p), "0")
+                        .await
+                {
+                    warn!(platform = p, error = %e, "cookie expired flag clear failed");
+                }
 
                 if ok_streak <= -HYSTERESIS_ROUNDS && is_down {
                     maybe_notify_platform_recovered(bot, state, p).await;
@@ -1740,6 +1748,13 @@ fn outbox_abandon_due(
 }
 
 async fn abandon_outbox_row(bot: &Client, state: &AppState, row: &db::OutboxRow, reason_key: &str) {
+    // Mark first: if the write fails, the row stays queued and is retried next tick without
+    // sending the same abandonment notice again.
+    if let Err(e) = db::mark_entry_sent(&state.db, &row.chat_id, &row.feed_url, &row.entry_id).await
+    {
+        warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to mark abandoned entry as sent; keeping the row");
+        return;
+    }
     let lang = match db::get_chat_owner(&state.db, &row.chat_id).await {
         Ok(Some(owner)) => owner_lang(state, owner).await,
         _ => Lang::En,
@@ -1754,11 +1769,6 @@ async fn abandon_outbox_row(bot: &Client, state: &AppState, row: &db::OutboxRow,
         entry_link.as_deref().unwrap_or(""),
     );
     notify_owner_html(bot, state, &row.chat_id, &msg).await;
-    if let Err(e) = db::mark_entry_sent(&state.db, &row.chat_id, &row.feed_url, &row.entry_id).await
-    {
-        warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to mark abandoned entry as sent; keeping the row");
-        return;
-    }
     if let Err(e) = db::outbox_delete(&state.db, row.id).await {
         warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to delete abandoned entry");
     }

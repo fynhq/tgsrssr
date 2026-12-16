@@ -89,7 +89,7 @@ pub async fn add_subscription_with_sent(
     feed_title: Option<&str>,
     entry_ids: &[String],
 ) -> anyhow::Result<()> {
-    let mut tx = db.begin().await?;
+    let mut tx = super::begin_write(db).await?;
     let chat_exists: Option<(i64,)> =
         sqlx::query_as("SELECT 1 FROM chats WHERE chat_id = ? AND enabled = 1")
             .bind(chat_id)
@@ -157,7 +157,7 @@ pub async fn entry_dedup_state(
 }
 
 pub async fn delete_subscription(db: &Db, sub_id: i64) -> anyhow::Result<()> {
-    let mut tx = db.begin().await?;
+    let mut tx = super::begin_write(db).await?;
     let row: Option<(String, String)> =
         sqlx::query_as("SELECT chat_id, feed_url FROM subscriptions WHERE id = ?")
             .bind(sub_id)
@@ -431,7 +431,7 @@ pub async fn reenable_due_auto_disabled(
     send_cooldown_minutes: i64,
     allow_send_heal: bool,
 ) -> anyhow::Result<u64> {
-    let mut tx = db.begin().await?;
+    let mut tx = super::begin_write(db).await?;
     let send_heal: i64 = if allow_send_heal { 1 } else { 0 };
     let select =
         format!("SELECT chat_id, feed_url FROM subscriptions WHERE {AUTO_DISABLED_DUE_PREDICATE}");

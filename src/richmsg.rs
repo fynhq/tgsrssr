@@ -184,7 +184,9 @@ async fn build_rich_file(
                         round_message: false,
                         supports_streaming: true,
                         nosound: false,
-                        duration: f64::from(item.duration.unwrap_or(0)),
+                        duration: f64::from(crate::media::clamp_duration(
+                            item.duration.unwrap_or(0),
+                        )),
                         w: item.width as i32,
                         h: item.height as i32,
                         preload_prefix_size: None,

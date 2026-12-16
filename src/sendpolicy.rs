@@ -138,7 +138,12 @@ pub fn is_forbidden_error(err: &anyhow::Error) -> bool {
 }
 
 pub fn is_message_too_long(err: &anyhow::Error) -> bool {
-    rpc_error(err).is_some_and(|rpc| rpc.name.contains("TOO_LONG"))
+    rpc_error(err).is_some_and(|rpc| {
+        matches!(
+            rpc.name.as_str(),
+            "MESSAGE_TOO_LONG" | "MEDIA_CAPTION_TOO_LONG"
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -402,6 +407,7 @@ mod tests {
             "MEDIA_CAPTION_TOO_LONG",
             None
         )));
+        assert!(!is_message_too_long(&rpc(400, "ENTITIES_TOO_LONG", None)));
         assert!(!is_message_too_long(&rpc(400, "PEER_ID_INVALID", None)));
     }
 

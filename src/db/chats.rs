@@ -100,7 +100,7 @@ pub async fn migrate_chat_id(db: &Db, old_chat_id: &str, new_chat_id: &str) -> a
     if old_chat_id == new_chat_id {
         return Ok(());
     }
-    let mut tx = db.begin().await?;
+    let mut tx = super::begin_write(db).await?;
 
     let old_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM chats WHERE chat_id = ?")
         .bind(old_chat_id)
