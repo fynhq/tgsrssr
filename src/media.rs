@@ -1299,6 +1299,13 @@ pub fn photo_format_compatible(path: &std::path::Path) -> bool {
     )
 }
 
+// vaegram names a photo upload from the path basename, so photos travel as bytes under the logical name.
+pub async fn read_photo_upload(path: &std::path::Path) -> std::io::Result<(String, Vec<u8>)> {
+    let name = logical_file_name(path);
+    let bytes = tokio::fs::read(path).await?;
+    Ok((name, bytes))
+}
+
 pub const MAX_THUMB_PIXELS: u64 = 40_000_000;
 
 pub fn thumb_pixels_allowed(width: u32, height: u32) -> bool {
@@ -1626,6 +1633,18 @@ mod tests {
             "a.tgsr"
         );
         assert_eq!(logical_file_name(std::path::Path::new("a")), "a");
+    }
+
+    #[tokio::test]
+    async fn read_photo_upload_returns_logical_name_and_bytes() {
+        let path =
+            std::env::temp_dir().join(format!("tgsrssr_upload_{}.png.tgsr", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"png-bytes").unwrap();
+        let (name, bytes) = read_photo_upload(&path).await.unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(name, logical_file_name(&path));
+        assert!(!name.ends_with(".tgsr"));
+        assert_eq!(bytes, b"png-bytes");
     }
 
     #[test]

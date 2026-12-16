@@ -452,6 +452,10 @@ enum InputMediaFile {
         name: String,
     },
     FileId(String),
+    Bytes {
+        name: String,
+        bytes: Vec<u8>,
+    },
 }
 
 impl InputMediaFile {
@@ -463,16 +467,22 @@ impl InputMediaFile {
         })
     }
 
+    async fn from_photo_path(path: &std::path::Path) -> anyhow::Result<Self> {
+        let (name, bytes) = crate::media::read_photo_upload(path).await?;
+        Ok(Self::Bytes { name, bytes })
+    }
+
     fn source(&self) -> vaegram::Result<FileSource<'_>> {
         match self {
             Self::Path { path, .. } => Ok(FileSource::from(path.as_path())),
             Self::FileId(id) => FileSource::file_id(id),
+            Self::Bytes { name, bytes } => Ok(Upload::bytes(name, bytes).into()),
         }
     }
 
     fn file_name(&self) -> Option<&str> {
         match self {
-            Self::Path { name, .. } => Some(name.as_str()),
+            Self::Path { name, .. } | Self::Bytes { name, .. } => Some(name.as_str()),
             Self::FileId(_) => None,
         }
     }
@@ -486,19 +496,44 @@ async fn thumb_upload(path: &std::path::Path) -> Option<Upload<'_>> {
     }
 }
 
+async fn cached_input(
+    db: &Db,
+    item: &MediaItem,
+    mode: &str,
+    use_cache: bool,
+) -> Option<InputMediaFile> {
+    if !use_cache {
+        return None;
+    }
+    let key = file_id_key(&item.content_hash, mode);
+    match db::get_cached_file_id(db, &key).await {
+        Ok(Some(fid)) => Some(InputMediaFile::FileId(fid)),
+        _ => None,
+    }
+}
+
 async fn resolve_input(
     db: &Db,
     item: &MediaItem,
     mode: &str,
     use_cache: bool,
 ) -> anyhow::Result<InputMediaFile> {
-    if use_cache {
-        let key = file_id_key(&item.content_hash, mode);
-        if let Ok(Some(fid)) = db::get_cached_file_id(db, &key).await {
-            return Ok(InputMediaFile::FileId(fid));
-        }
+    if let Some(cached) = cached_input(db, item, mode, use_cache).await {
+        return Ok(cached);
     }
     InputMediaFile::from_path(&item.path).await
+}
+
+async fn resolve_photo_input(
+    db: &Db,
+    item: &MediaItem,
+    mode: &str,
+    use_cache: bool,
+) -> anyhow::Result<InputMediaFile> {
+    if let Some(cached) = cached_input(db, item, mode, use_cache).await {
+        return Ok(cached);
+    }
+    InputMediaFile::from_photo_path(&item.path).await
 }
 
 fn message_file_id_for(msg: &Message, mode: &str) -> Option<String> {
@@ -1559,7 +1594,7 @@ async fn send_op(
                 op,
                 false,
                 |cache_enabled, _attach_thumb| async move {
-                    let inp = resolve_input(db, p, "photo", cache_enabled).await?;
+                    let inp = resolve_photo_input(db, p, "photo", cache_enabled).await?;
                     let mut req = bot.send_photo(chat_id, inp.source()?);
                     if !caption.is_empty() {
                         req = req.caption(caption).parse_mode(ParseMode::Html);
@@ -1654,7 +1689,13 @@ async fn send_op(
                 |cache_enabled, attach_thumb| async move {
                     let mut inputs = Vec::with_capacity(items.len());
                     for m in items.iter() {
-                        inputs.push(resolve_input(db, m, group_item_mode(m), cache_enabled).await?);
+                        let mode = group_item_mode(m);
+                        let inp = if m.kind == MediaKind::Video {
+                            resolve_input(db, m, mode, cache_enabled).await?
+                        } else {
+                            resolve_photo_input(db, m, mode, cache_enabled).await?
+                        };
+                        inputs.push(inp);
                     }
                     let mut group: Vec<VtInputMedia> = Vec::with_capacity(items.len());
                     for (j, (m, inp)) in items.iter().zip(inputs.iter()).enumerate() {
@@ -2571,6 +2612,25 @@ mod tests {
         assert!(footer.is_empty());
         assert_eq!(chunks.len(), 1);
         assert_eq!(visible_len(&chunks[0]), SAFE_LIMIT - 2);
+    }
+
+    #[tokio::test]
+    async fn photo_input_uploads_bytes_under_the_logical_name() {
+        let path = std::env::temp_dir().join(format!(
+            "tgsrssr_photo_input_{}.jpg.tgsr",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::write(&path, b"jpeg-bytes").await.unwrap();
+        let inp = InputMediaFile::from_photo_path(&path).await.unwrap();
+        tokio::fs::remove_file(&path).await.ok();
+        let InputMediaFile::Bytes { name, bytes } = &inp else {
+            panic!("photo uploads must carry an explicit logical file name");
+        };
+        assert_eq!(name, &crate::media::logical_file_name(&path));
+        assert!(!name.ends_with(".tgsr"));
+        assert_eq!(bytes, b"jpeg-bytes");
+        assert_eq!(inp.file_name(), Some(name.as_str()));
+        assert!(inp.source().is_ok());
     }
 
     #[test]

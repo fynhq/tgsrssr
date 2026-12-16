@@ -122,14 +122,20 @@ async fn upload_rich_file(bot: &Client, path: &Path) -> anyhow::Result<base::Inp
     Ok(uploaded.into_raw())
 }
 
+async fn upload_rich_photo(bot: &Client, path: &Path) -> anyhow::Result<base::InputFile> {
+    let (name, bytes) = crate::media::read_photo_upload(path).await?;
+    let uploaded = bot.upload_file(Upload::bytes(&name, &bytes)).await?;
+    Ok(uploaded.into_raw())
+}
+
 async fn build_rich_file(
     bot: &Client,
     peer: &base::InputPeer,
     item: &RichMedia,
 ) -> anyhow::Result<base::InputRichFile> {
-    let file = upload_rich_file(bot, &item.path).await?;
     match item.kind {
         RichMediaKind::Photo => {
+            let file = upload_rich_photo(bot, &item.path).await?;
             let media = base::InputMedia::InputMediaUploadedPhoto(Box::new(
                 types::InputMediaUploadedPhoto {
                     spoiler: false,
@@ -166,6 +172,7 @@ async fn build_rich_file(
             )))
         }
         RichMediaKind::Video | RichMediaKind::Document => {
+            let file = upload_rich_file(bot, &item.path).await?;
             let thumb = match &item.thumbnail {
                 Some(thumb_path) => Some(upload_rich_file(bot, thumb_path).await?),
                 None => None,
