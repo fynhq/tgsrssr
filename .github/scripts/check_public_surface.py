@@ -66,6 +66,7 @@ TREE_ALLOW = {
     "doc/README.fr.md": {"cjk"},
     "doc/README.pt.md": {"cjk"},
     "doc/README.de.md": {"cjk"},
+    "doc/README.ar.md": {"cjk"},
     "compose.example.yaml": {"cjk", "env-narration"},
     ".github/workflows/ci.yml": {"env-narration"},
     ".github/scripts/check_public_surface.py": {"all"},
