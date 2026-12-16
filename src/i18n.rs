@@ -5,10 +5,27 @@ use std::sync::OnceLock;
 pub enum Lang {
     Zh,
     En,
+    Ru,
+    Es,
+    Ja,
+    Ko,
+    Fr,
+    Pt,
+    De,
 }
 
 impl Lang {
-    pub const ALL: [Self; 2] = [Self::Zh, Self::En];
+    pub const ALL: [Self; 9] = [
+        Self::Zh,
+        Self::En,
+        Self::Ru,
+        Self::Es,
+        Self::Ja,
+        Self::Ko,
+        Self::Fr,
+        Self::Pt,
+        Self::De,
+    ];
 
     pub fn from_language_code(code: Option<&str>) -> Self {
         let Some(code) = code else {
@@ -43,6 +60,13 @@ impl Lang {
         match self {
             Lang::Zh => "zh",
             Lang::En => "en",
+            Lang::Ru => "ru",
+            Lang::Es => "es",
+            Lang::Ja => "ja",
+            Lang::Ko => "ko",
+            Lang::Fr => "fr",
+            Lang::Pt => "pt",
+            Lang::De => "de",
         }
     }
 
@@ -62,15 +86,36 @@ impl Lang {
         match self {
             Lang::Zh => include_str!("../locales/zh.conf"),
             Lang::En => include_str!("../locales/en.conf"),
+            Lang::Ru => include_str!("../locales/ru.conf"),
+            Lang::Es => include_str!("../locales/es.conf"),
+            Lang::Ja => include_str!("../locales/ja.conf"),
+            Lang::Ko => include_str!("../locales/ko.conf"),
+            Lang::Fr => include_str!("../locales/fr.conf"),
+            Lang::Pt => include_str!("../locales/pt.conf"),
+            Lang::De => include_str!("../locales/de.conf"),
         }
     }
 
     fn strings(self) -> &'static HashMap<&'static str, String> {
         static ZH: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
         static EN: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+        static RU: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+        static ES: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+        static JA: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+        static KO: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+        static FR: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+        static PT: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+        static DE: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
         match self {
             Lang::Zh => ZH.get_or_init(|| parse(self.source())),
             Lang::En => EN.get_or_init(|| parse(self.source())),
+            Lang::Ru => RU.get_or_init(|| parse(self.source())),
+            Lang::Es => ES.get_or_init(|| parse(self.source())),
+            Lang::Ja => JA.get_or_init(|| parse(self.source())),
+            Lang::Ko => KO.get_or_init(|| parse(self.source())),
+            Lang::Fr => FR.get_or_init(|| parse(self.source())),
+            Lang::Pt => PT.get_or_init(|| parse(self.source())),
+            Lang::De => DE.get_or_init(|| parse(self.source())),
         }
     }
 }
@@ -174,18 +219,39 @@ mod tests {
         assert_eq!(Lang::from_language_code(Some("zh")), Lang::Zh);
         assert_eq!(Lang::from_language_code(Some("ZH-HANS")), Lang::Zh);
         assert_eq!(Lang::from_language_code(Some("en")), Lang::En);
-        assert_eq!(Lang::from_language_code(Some("ru")), Lang::En);
-        assert_eq!(Lang::from_language_code(Some("ja")), Lang::En);
+        assert_eq!(Lang::from_language_code(Some("ru")), Lang::Ru);
+        assert_eq!(Lang::from_language_code(Some("ru-RU")), Lang::Ru);
+        assert_eq!(Lang::from_language_code(Some("es")), Lang::Es);
+        assert_eq!(Lang::from_language_code(Some("es-419")), Lang::Es);
+        assert_eq!(Lang::from_language_code(Some("ja")), Lang::Ja);
+        assert_eq!(Lang::from_language_code(Some("ja-JP")), Lang::Ja);
+        assert_eq!(Lang::from_language_code(Some("ko")), Lang::Ko);
+        assert_eq!(Lang::from_language_code(Some("ko-KR")), Lang::Ko);
+        assert_eq!(Lang::from_language_code(Some("fr")), Lang::Fr);
+        assert_eq!(Lang::from_language_code(Some("fr-FR")), Lang::Fr);
+        assert_eq!(Lang::from_language_code(Some("pt")), Lang::Pt);
+        assert_eq!(Lang::from_language_code(Some("pt-BR")), Lang::Pt);
+        assert_eq!(Lang::from_language_code(Some("de")), Lang::De);
+        assert_eq!(Lang::from_language_code(Some("de-DE")), Lang::De);
+        assert_eq!(Lang::from_language_code(Some("ar")), Lang::En);
         assert_eq!(Lang::from_language_code(None), Lang::En);
     }
 
     #[test]
     fn db_value_roundtrip() {
-        assert_eq!(Lang::from_db_value(Lang::Zh.db_value()), Lang::Zh);
-        assert_eq!(Lang::from_db_value(Lang::En.db_value()), Lang::En);
+        for lang in Lang::ALL {
+            assert_eq!(Lang::from_db_value(lang.db_value()), lang);
+        }
         assert_eq!(Lang::from_db_value("unknown"), Lang::En);
         assert_eq!(Lang::from_code("zh"), Some(Lang::Zh));
         assert_eq!(Lang::from_code("en"), Some(Lang::En));
+        assert_eq!(Lang::from_code("ru"), Some(Lang::Ru));
+        assert_eq!(Lang::from_code("es"), Some(Lang::Es));
+        assert_eq!(Lang::from_code("ja"), Some(Lang::Ja));
+        assert_eq!(Lang::from_code("ko"), Some(Lang::Ko));
+        assert_eq!(Lang::from_code("fr"), Some(Lang::Fr));
+        assert_eq!(Lang::from_code("pt"), Some(Lang::Pt));
+        assert_eq!(Lang::from_code("de"), Some(Lang::De));
         assert_eq!(Lang::from_code("unknown"), None);
     }
 
@@ -216,6 +282,13 @@ mod tests {
     fn language_picker_labels_are_self_names() {
         assert_eq!(Lang::Zh.label(), "\u{4e2d}\u{6587}");
         assert_eq!(Lang::En.label(), "English");
+        assert_eq!(Lang::Ru.label(), "Русский");
+        assert_eq!(Lang::Es.label(), "Español");
+        assert_eq!(Lang::Ja.label(), "\u{65e5}\u{672c}\u{8a9e}");
+        assert_eq!(Lang::Ko.label(), "한국어");
+        assert_eq!(Lang::Fr.label(), "Français");
+        assert_eq!(Lang::Pt.label(), "Português");
+        assert_eq!(Lang::De.label(), "Deutsch");
     }
 
     #[test]

@@ -1,9 +1,9 @@
 ## tgsrssr compose 模板（所有可选项均按代码默认值）。
 ## tgsrssr compose template (all optional values match code defaults).
 ##
-## 新部署参考：复制为 compose.yaml，填入 TELOXIDE_TOKEN / ADMIN_USER_IDS，
+## 新部署参考：复制为 compose.yaml，填入 BOT_TOKEN / TG_API_ID / TG_API_HASH / ADMIN_USER_IDS，
 ## 按需取消注释调优项。除必填项外，全部注释项均与代码默认值一致，不设置时行为完全相同。
-## For new deployments: copy to compose.yaml, fill in TELOXIDE_TOKEN / ADMIN_USER_IDS,
+## For new deployments: copy to compose.yaml, fill in BOT_TOKEN / TG_API_ID / TG_API_HASH / ADMIN_USER_IDS,
 ## and uncomment tuning options as needed. All commented values match code defaults —
 ## leaving them unset behaves identically.
 ##
@@ -30,7 +30,12 @@ services:
       ## ===== 必填 / Required =====
 
       ## BotFather token
-      TELOXIDE_TOKEN: "123456789:ABCdefGHIjklMNOpqrSTUvwxYZ"
+      BOT_TOKEN: "123456789:ABCdefGHIjklMNOpqrSTUvwxYZ"
+
+      ## my.telegram.org 申请的应用凭据（必填）
+      ## Application credentials from my.telegram.org (required)
+      TG_API_ID: "123456"
+      TG_API_HASH: "0123456789abcdef0123456789abcdef"
 
       ## 管理员：必须配置，且只能一个正整数用户 ID；可用 /cookies、/loget，接收平台告警。
       ## 配置 0 个、多个或非正数将在启动时直接报错退出。
@@ -38,6 +43,12 @@ services:
       ## receives platform alerts. Setting zero, multiple, or non-positive IDs
       ## makes startup fail with an error.
       ADMIN_USER_IDS: "123456789"
+
+      ## MTProto 会话文件路径（首次启动登录后生成；含登录凭据，勿泄露）。
+      ## 默认 data/tgsrssr.session，位于挂载的 ./data 卷内。
+      ## MTProto session file path (written on first login; a login credential — keep private).
+      ## Defaults to data/tgsrssr.session inside the mounted ./data volume.
+      # TG_SESSION_PATH: "data/tgsrssr.session"
 
       ## ===== 访问控制 / Access control =====
 
@@ -50,25 +61,10 @@ services:
 
       ## ===== 平台/网络拓扑（按部署环境调整）/ Platform & network topology =====
 
-      ## bot-api 容器内的共享媒体目录（富消息附件 file:// 直读；2GB 上限
-      ## 仅由 BOT_API_URL 启用）。默认即此值，仅当本地 bot-api 部署使用了
-      ## 不同的容器内路径时才需取消注释并修改。
-      ## Shared media directory inside the bot-api container (rich-message file://
-      ## attachments; the 2GB cap is enabled by BOT_API_URL alone). This is the
-      ## default; uncomment only if your local bot-api uses a different in-container
-      ## path.
-      # BOT_API_MEDIA_DIR: "/var/lib/telegram-bot-api-media"
-
-      ## 默认空=官方 API；本地 bot-api 时设置，此时 BOT_PROXY 被忽略
-      ## 本地 bot-api 应只监听 127.0.0.1，勿在不可信网络中暴露其 HTTP 端口
-      ## Empty = official API; set for a local bot-api, which makes BOT_PROXY ignored
-      ## Keep a local bot-api bound to 127.0.0.1; do not expose its HTTP port on untrusted networks
-      # BOT_API_URL: "http://127.0.0.1:8081"
-
-      ## Bot API 代理（http:// / socks5:// / socks5h://）；默认空=直连。
-      ## 仅 BOT_API_URL 为空时生效；RSS/平台/媒体仍走 RSS_PROXY。
-      ## Bot API proxy (http:// / socks5:// / socks5h://); empty = direct.
-      ## Only used when BOT_API_URL is empty; RSS/platform/media keep using RSS_PROXY.
+      ## Telegram（MTProto）代理：http:// / socks5:// / socks5h:// 或 t.me/proxy 链接；
+      ## 默认空=直连。RSS/平台/媒体仍走 RSS_PROXY。
+      ## Telegram (MTProto) proxy: http:// / socks5:// / socks5h:// or a t.me/proxy link;
+      ## empty = direct. RSS/platform/media keep using RSS_PROXY.
       # BOT_PROXY: "socks5h://127.0.0.1:1080"
 
       ## 默认空=直连
@@ -164,24 +160,9 @@ services:
       ## 媒体目录（单容器部署用本地目录即可）
       ## Media directory (a local directory is fine for single-container deployments)
       - ./media:/app/media
-      ## 仅当部署本地 telegram-bot-api 时：把上面 ./media 换成与 bot-api 共享的宿主目录，
-      ## 并设置 BOT_API_URL 与 BOT_API_MEDIA_DIR。bot-api 容器需把同一宿主目录挂到
-      ## BOT_API_MEDIA_DIR（富消息图片/视频附件由 bot-api 服务器 file:// 直读）；标准发送
-      ## 由本进程从 /app/media 流式上传，本容器无需挂载 BOT_API_MEDIA_DIR。例如：
-      ## Only when deploying a local telegram-bot-api: replace ./media above with a host
-      ## directory shared with bot-api and set BOT_API_URL / BOT_API_MEDIA_DIR. The bot-api
-      ## container must mount that host directory at BOT_API_MEDIA_DIR (rich-message photo/video
-      ## attachments are read server-side via file://); standard sends stream from /app/media,
-      ## so this container does not need to mount BOT_API_MEDIA_DIR. Example:
-      # - ../telegram-bot-api/media:/app/media
       - ./logs:/app/logs
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
-    deploy:
-      resources:
-        limits:
-          memory: 1G
-          cpus: "1.0"
