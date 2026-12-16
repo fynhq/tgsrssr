@@ -1,11 +1,9 @@
-use anyhow::Context;
-use reqwest_bot::multipart::{Form, Part};
-use serde::Deserialize;
-use serde_json::{json, Map, Value};
-use teloxide::prelude::Bot;
-use teloxide::types::{Message, MessageId};
+//! Rich message sending (MTProto sendMessage with InputRichMessage).
+use std::path::{Path, PathBuf};
 
-pub(crate) const RICH_OUTCOME_UNCERTAIN: &str = "rich message outcome uncertain";
+use vaegram::raw::{base, functions, types};
+use vaegram::types::{InputRichMessage, Message, Upload};
+use vaegram::Client;
 
 static RICH_UNSUPPORTED_UNTIL_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -17,117 +15,31 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn unsupported_cooldown(err_str: &str) -> Option<std::time::Duration> {
-    let lower = err_str.to_ascii_lowercase();
-    let method_missing = lower.contains("unknown method")
-        || lower.contains("method not found")
-        || (lower.contains("not found") && lower.contains("sendrichmessage"));
-    if method_missing {
-        return Some(std::time::Duration::from_secs(24 * 3600));
-    }
-    if lower.contains("telegram api error 404") {
-        return Some(std::time::Duration::from_secs(30 * 60));
-    }
-    None
-}
-
-#[derive(Debug, Deserialize)]
-struct TelegramResponse<T> {
-    ok: bool,
-    result: Option<T>,
-    description: Option<String>,
-    error_code: Option<i32>,
-    parameters: Option<TelegramResponseParameters>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TelegramResponseParameters {
-    retry_after: Option<u64>,
-}
-
 pub fn is_unsupported() -> bool {
     now_ms() < RICH_UNSUPPORTED_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub fn note_send_error(err_str: &str) {
-    let Some(cooldown) = unsupported_cooldown(err_str) else {
+fn is_unsupported_error(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<vaegram::Error>(),
+        Some(vaegram::Error::Rpc(rpc)) if rpc.name == "RICH_MESSAGE_UNSUPPORTED"
+    )
+}
+
+pub fn note_send_error(err: &anyhow::Error) {
+    if !is_unsupported_error(err) {
         return;
-    };
+    }
     let now = now_ms();
-    let until = now.saturating_add(cooldown.as_millis() as u64);
+    let until = now.saturating_add(24 * 3600 * 1000);
     let previous = RICH_UNSUPPORTED_UNTIL_MS.swap(until, std::sync::atomic::Ordering::Relaxed);
     if previous <= now {
         tracing::warn!(
-            error = %err_str,
-            cooldown_secs = cooldown.as_secs(),
-            "rich message endpoint unavailable; temporarily disabling the rich path"
+            error = %format!("{:#}", err),
+            cooldown_secs = 24 * 3600,
+            "rich messages unsupported; temporarily disabling the rich path"
         );
     }
-}
-
-async fn parse_response<T: for<'de> Deserialize<'de>>(
-    response: reqwest_bot::Response,
-) -> anyhow::Result<T> {
-    const MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
-    let status = response.status();
-    let mut response = response;
-    let mut body: Vec<u8> = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| e.without_url())
-        .with_context(|| format!("{RICH_OUTCOME_UNCERTAIN}: response read failed"))?
-    {
-        body.extend_from_slice(&chunk);
-        if body.len() > MAX_RESPONSE_BYTES {
-            anyhow::bail!(
-                "{RICH_OUTCOME_UNCERTAIN}: response too large (limit {} bytes)",
-                MAX_RESPONSE_BYTES
-            );
-        }
-    }
-    let parsed: TelegramResponse<T> = serde_json::from_slice(&body).map_err(|e| {
-        anyhow::anyhow!(
-            "{RICH_OUTCOME_UNCERTAIN}: response parse failed (HTTP {}): {}",
-            status.as_u16(),
-            e
-        )
-    })?;
-    if parsed.ok {
-        return parsed
-            .result
-            .ok_or_else(|| anyhow::anyhow!("{RICH_OUTCOME_UNCERTAIN}: response missing result"));
-    }
-
-    let mut description = parsed
-        .description
-        .unwrap_or_else(|| "unknown Telegram API error".to_string());
-    if let Some(retry_after) = parsed.parameters.and_then(|p| p.retry_after) {
-        description.push_str(&format!(" (retry after {retry_after}s)"));
-    }
-    anyhow::bail!(
-        "Telegram API error {}: {}",
-        parsed.error_code.unwrap_or(status.as_u16() as i32),
-        description
-    )
-}
-
-fn method_url(bot: &Bot, method: &str) -> String {
-    format!(
-        "{}/bot{}/{method}",
-        bot.api_url().as_str().trim_end_matches('/'),
-        bot.token()
-    )
-}
-
-#[derive(Debug, Clone)]
-pub enum RichMediaSource {
-    FileId(String),
-    FilePath(String),
-    File {
-        path: std::path::PathBuf,
-        filename: String,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,506 +53,295 @@ pub enum RichMediaKind {
 pub struct RichMedia {
     pub id: String,
     pub kind: RichMediaKind,
-    pub source: RichMediaSource,
-    pub thumbnail: Option<RichMediaSource>,
+    pub path: PathBuf,
+    pub filename: String,
+    pub thumbnail: Option<PathBuf>,
     pub width: u32,
     pub height: u32,
     pub duration: Option<u32>,
     pub disable_content_type_detection: bool,
 }
 
-async fn value_and_part(
-    source: RichMediaSource,
-    part_name: &str,
-) -> anyhow::Result<(String, Option<Part>)> {
-    match source {
-        RichMediaSource::FileId(id) => Ok((id, None)),
-        RichMediaSource::FilePath(path) => Ok((format!("file://{path}"), None)),
-        RichMediaSource::File { path, filename } => {
-            let file = tokio::fs::File::open(&path)
-                .await
-                .with_context(|| format!("open rich media file failed: {}", path.display()))?;
-            let len = file
-                .metadata()
-                .await
-                .with_context(|| format!("stat rich media file failed: {}", path.display()))?
-                .len();
-            let part = Part::stream_with_length(file, len).file_name(filename);
-            Ok((format!("attach://{part_name}"), Some(part)))
-        }
+fn random_i64() -> i64 {
+    let uuid = uuid::Uuid::new_v4();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&uuid.as_bytes()[..8]);
+    i64::from_le_bytes(bytes)
+}
+
+fn mime_for_name(name: &str, kind: RichMediaKind) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "svg" => "image/svg+xml",
+        "heic" => "image/heic",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "3gp" => "video/3gpp",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "txt" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        _ => match kind {
+            RichMediaKind::Photo => "image/jpeg",
+            RichMediaKind::Video => "video/mp4",
+            RichMediaKind::Document => "application/octet-stream",
+        },
     }
 }
 
-fn rich_media_object(
-    kind: RichMediaKind,
-    media_value: &str,
-    width: u32,
-    height: u32,
-    duration: Option<u32>,
-    thumbnail_value: Option<&str>,
-    disable_content_type_detection: bool,
-) -> Value {
-    let media_type = match kind {
-        RichMediaKind::Photo => "photo",
-        RichMediaKind::Video => "video",
-        RichMediaKind::Document => "document",
-    };
-    let mut object = Map::new();
-    object.insert("type".to_string(), Value::String(media_type.to_string()));
-    object.insert("media".to_string(), Value::String(media_value.to_string()));
+async fn upload_rich_file(bot: &Client, path: &Path) -> anyhow::Result<base::InputFile> {
+    let uploaded = bot.upload_file(Upload::Path(path)).await?;
+    Ok(uploaded.into_raw())
+}
 
-    match kind {
-        RichMediaKind::Video => {
-            if width > 0 {
-                object.insert("width".to_string(), json!(width));
-            }
-            if height > 0 {
-                object.insert("height".to_string(), json!(height));
-            }
-            if let Some(duration) = duration {
-                object.insert("duration".to_string(), json!(duration));
-            }
-            object.insert("supports_streaming".to_string(), json!(true));
-            if let Some(thumb) = thumbnail_value {
-                object.insert("thumbnail".to_string(), Value::String(thumb.to_string()));
-            }
+async fn build_rich_file(
+    bot: &Client,
+    peer: &base::InputPeer,
+    item: &RichMedia,
+) -> anyhow::Result<base::InputRichFile> {
+    let file = upload_rich_file(bot, &item.path).await?;
+    match item.kind {
+        RichMediaKind::Photo => {
+            let media = base::InputMedia::InputMediaUploadedPhoto(Box::new(
+                types::InputMediaUploadedPhoto {
+                    spoiler: false,
+                    live_photo: false,
+                    file,
+                    stickers: None,
+                    ttl_seconds: None,
+                    video: None,
+                },
+            ));
+            let stored = bot
+                .invoke(&functions::messages::UploadMedia {
+                    business_connection_id: None,
+                    peer: peer.clone(),
+                    media,
+                })
+                .await?;
+            let base::MessageMedia::MessageMediaPhoto(photo_media) = stored else {
+                anyhow::bail!("uploadMedia returned no photo for rich media {}", item.id);
+            };
+            let Some(base::Photo::Photo(photo)) = photo_media.photo else {
+                anyhow::bail!("uploadMedia returned no photo for rich media {}", item.id);
+            };
+            let input_photo = base::InputPhoto::InputPhoto(Box::new(types::InputPhoto {
+                id: photo.id,
+                access_hash: photo.access_hash,
+                file_reference: photo.file_reference,
+            }));
+            Ok(base::InputRichFile::InputRichFilePhoto(Box::new(
+                types::InputRichFilePhoto {
+                    id: item.id.clone(),
+                    photo: input_photo,
+                },
+            )))
         }
-        RichMediaKind::Document => {
-            if let Some(thumb) = thumbnail_value {
-                object.insert("thumbnail".to_string(), Value::String(thumb.to_string()));
+        RichMediaKind::Video | RichMediaKind::Document => {
+            let thumb = match &item.thumbnail {
+                Some(thumb_path) => Some(upload_rich_file(bot, thumb_path).await?),
+                None => None,
+            };
+            let mut attributes = Vec::new();
+            if item.kind == RichMediaKind::Video {
+                attributes.push(base::DocumentAttribute::DocumentAttributeVideo(Box::new(
+                    types::DocumentAttributeVideo {
+                        round_message: false,
+                        supports_streaming: true,
+                        nosound: false,
+                        duration: f64::from(item.duration.unwrap_or(0)),
+                        w: item.width as i32,
+                        h: item.height as i32,
+                        preload_prefix_size: None,
+                        video_start_ts: None,
+                        video_codec: None,
+                    },
+                )));
             }
-            if disable_content_type_detection {
-                object.insert("disable_content_type_detection".to_string(), json!(true));
-            }
+            attributes.push(base::DocumentAttribute::DocumentAttributeFilename(
+                Box::new(types::DocumentAttributeFilename {
+                    file_name: item.filename.clone(),
+                }),
+            ));
+            let media = base::InputMedia::InputMediaUploadedDocument(Box::new(
+                types::InputMediaUploadedDocument {
+                    nosound_video: false,
+                    force_file: item.disable_content_type_detection,
+                    spoiler: false,
+                    file,
+                    thumb,
+                    mime_type: mime_for_name(&item.filename, item.kind).into(),
+                    attributes,
+                    stickers: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: None,
+                },
+            ));
+            let stored = bot
+                .invoke(&functions::messages::UploadMedia {
+                    business_connection_id: None,
+                    peer: peer.clone(),
+                    media,
+                })
+                .await?;
+            let base::MessageMedia::MessageMediaDocument(doc_media) = stored else {
+                anyhow::bail!(
+                    "uploadMedia returned no document for rich media {}",
+                    item.id
+                );
+            };
+            let Some(base::Document::Document(document)) = doc_media.document else {
+                anyhow::bail!(
+                    "uploadMedia returned no document for rich media {}",
+                    item.id
+                );
+            };
+            let input_document =
+                base::InputDocument::InputDocument(Box::new(types::InputDocument {
+                    id: document.id,
+                    access_hash: document.access_hash,
+                    file_reference: document.file_reference,
+                }));
+            Ok(base::InputRichFile::InputRichFileDocument(Box::new(
+                types::InputRichFileDocument {
+                    id: item.id.clone(),
+                    document: input_document,
+                },
+            )))
         }
-        RichMediaKind::Photo => {}
     }
-
-    Value::Object(object)
 }
 
 pub async fn send_rich_message(
-    bot: &Bot,
+    bot: &Client,
     chat_id: i64,
     html: String,
     media: Vec<RichMedia>,
-    reply_to: Option<MessageId>,
 ) -> anyhow::Result<Message> {
     if html.trim().is_empty() && media.is_empty() {
         anyhow::bail!("empty rich message");
     }
-
-    let mut media_json: Vec<Value> = Vec::with_capacity(media.len());
-    let mut parts: Vec<(String, Part)> = Vec::new();
-    for item in media {
-        let RichMedia {
-            id,
-            kind,
-            source,
-            thumbnail,
-            width,
-            height,
-            duration,
-            disable_content_type_detection,
-        } = item;
-
-        let (media_value, media_part) = value_and_part(source, &id).await?;
-        if let Some(part) = media_part {
-            parts.push((id.clone(), part));
-        }
-
-        let thumbnail_value = match (kind, thumbnail) {
-            (RichMediaKind::Video | RichMediaKind::Document, Some(thumb)) => {
-                let thumb_name = format!("thumb_{id}");
-                let (thumb_value, thumb_part) = value_and_part(thumb, &thumb_name).await?;
-                if let Some(part) = thumb_part {
-                    parts.push((thumb_name, part));
-                }
-                Some(thumb_value)
-            }
-            _ => None,
-        };
-
-        let media_object = rich_media_object(
-            kind,
-            &media_value,
-            width,
-            height,
-            duration,
-            thumbnail_value.as_deref(),
-            disable_content_type_detection,
-        );
-
-        let mut item_object = Map::new();
-        item_object.insert("id".to_string(), Value::String(id));
-        item_object.insert("media".to_string(), media_object);
-        media_json.push(Value::Object(item_object));
+    if media.is_empty() {
+        let sent = bot
+            .send_rich_message(chat_id, InputRichMessage::html(html))
+            .await?;
+        return Ok(sent);
     }
 
-    let mut rich = Map::new();
-    rich.insert("html".to_string(), Value::String(html));
-    if !media_json.is_empty() {
-        rich.insert("media".to_string(), Value::Array(media_json));
+    let peer = bot.resolve_peer(chat_id).await?;
+    let mut files = Vec::with_capacity(media.len());
+    for item in &media {
+        files.push(build_rich_file(bot, &peer, item).await?);
     }
-    let rich = Value::Object(rich);
-
-    let url = method_url(bot, "sendRichMessage");
-    if parts.is_empty() {
-        let mut payload = Map::new();
-        payload.insert("chat_id".to_string(), json!(chat_id));
-        payload.insert("rich_message".to_string(), rich);
-        if let Some(id) = reply_to {
-            payload.insert(
-                "reply_parameters".to_string(),
-                json!({ "message_id": id.0 }),
-            );
-        }
-        let payload = Value::Object(payload);
-        let response = bot
-            .client()
-            .post(url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| e.without_url())
-            .context("rich message request failed")?;
-        return parse_response::<Message>(response).await;
-    }
-
-    let rich_json = serde_json::to_string(&rich)?;
-    let mut form = Form::new()
-        .text("chat_id", chat_id.to_string())
-        .text("rich_message", rich_json);
-    if let Some(id) = reply_to {
-        form = form.text(
-            "reply_parameters",
-            serde_json::to_string(&json!({ "message_id": id.0 }))?,
-        );
-    }
-    for (name, part) in parts {
-        form = form.part(name, part);
-    }
-
-    let response = match bot.client().post(url).multipart(form).send().await {
-        Ok(response) => response,
-        Err(e) => {
-            let e = e.without_url();
-            if e.is_body() {
-                return Err(anyhow::anyhow!(
-                    "rich media upload body read failed: {:#}",
-                    e
-                ));
-            }
-            return Err(anyhow::Error::new(e).context("rich message upload failed"));
-        }
+    let rich = types::InputRichMessageHTML {
+        rtl: false,
+        noautolink: false,
+        html,
+        files: Some(files),
     };
-    parse_response::<Message>(response).await
+    let request = functions::messages::SendMessage {
+        no_webpage: false,
+        silent: false,
+        background: false,
+        clear_draft: false,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        allow_paid_floodskip: false,
+        peer,
+        reply_to: None,
+        message: String::new(),
+        random_id: random_i64(),
+        reply_markup: None,
+        entities: None,
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_stars: None,
+        suggested_post: None,
+        rich_message: Some(base::InputRichMessage::InputRichMessageHTML(Box::new(rich))),
+    };
+    let updates = bot.invoke(&request).await?;
+    let sent = types::Message::new(0, vaegram::utils::get_peer(chat_id), 0, String::new());
+    let message = Message::from_updates(bot, updates, sent)?;
+    Ok(message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn file_id_and_file_path_do_not_require_parts() {
-        let (value, part) = value_and_part(RichMediaSource::FileId("abc".into()), "m0")
-            .await
-            .unwrap();
-        assert_eq!(value, "abc");
-        assert!(part.is_none());
-
-        let (value, part) = value_and_part(RichMediaSource::FilePath("/tmp/a.jpg".into()), "m0")
-            .await
-            .unwrap();
-        assert_eq!(value, "file:///tmp/a.jpg");
-        assert!(part.is_none());
-    }
-
-    #[tokio::test]
-    async fn local_file_uses_attach_reference() {
-        let path =
-            std::env::temp_dir().join(format!("tgsrssr-richmsg-{}.jpg", uuid::Uuid::new_v4()));
-        tokio::fs::write(&path, [1u8, 2, 3]).await.unwrap();
-        let (value, part) = value_and_part(
-            RichMediaSource::File {
-                path: path.clone(),
-                filename: "a.jpg".into(),
-            },
-            "m0",
-        )
-        .await
-        .unwrap();
-        assert_eq!(value, "attach://m0");
-        assert!(part.is_some());
-        tokio::fs::remove_file(&path).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn multipart_upload_streams_local_file_bytes() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let path =
-            std::env::temp_dir().join(format!("tgsrssr-richmsg-{}.bin", uuid::Uuid::new_v4()));
-        let payload: Vec<u8> = (0..=255u8).cycle().take(8 * 1024).collect();
-        tokio::fs::write(&path, &payload).await.unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let expected = payload.clone();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 16 * 1024];
-            let mut data = Vec::new();
-            loop {
-                let n = socket.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                data.extend_from_slice(&buf[..n]);
-                if let Some(head_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&data[..head_end]);
-                    let content_length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    if data.len() >= head_end + 4 + content_length {
-                        break;
-                    }
-                }
-            }
-            let request = String::from_utf8_lossy(&data);
-            assert!(
-                request.starts_with("POST /bot123:abc/sendRichMessage HTTP/1.1"),
-                "unexpected request line: {request}"
-            );
-            assert!(request.contains("filename=\"a.jpg\""));
-            assert!(request.contains("attach://m0"));
-            assert!(
-                data.windows(expected.len())
-                    .any(|w| w == expected.as_slice()),
-                "uploaded multipart body is missing the file bytes"
-            );
-
-            let body = r#"{"ok":true,"result":{"message_id":7,"date":1770000000,"chat":{"id":42,"type":"channel","title":"t"}}}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        });
-
-        let client = reqwest_bot::Client::builder().no_proxy().build().unwrap();
-        let bot = Bot::with_client("123:abc", client)
-            .set_api_url(format!("http://{addr}").parse().unwrap());
-        let message = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            send_rich_message(
-                &bot,
-                42,
-                "hello".into(),
-                vec![RichMedia {
-                    id: "m0".into(),
-                    kind: RichMediaKind::Photo,
-                    source: RichMediaSource::File {
-                        path: path.clone(),
-                        filename: "a.jpg".into(),
-                    },
-                    thumbnail: None,
-                    width: 0,
-                    height: 0,
-                    duration: None,
-                    disable_content_type_detection: false,
-                }],
-                None,
-            ),
-        )
-        .await
-        .expect("client timed out")
-        .unwrap();
-        assert_eq!(message.id.0, 7);
-        tokio::time::timeout(std::time::Duration::from_secs(5), server)
-            .await
-            .expect("server timed out")
-            .unwrap();
-        tokio::fs::remove_file(&path).await.unwrap();
-    }
-
     #[test]
-    fn document_media_object_keeps_detection_flag_and_thumbnail() {
-        let value = rich_media_object(
-            RichMediaKind::Document,
-            "attach://m0",
-            0,
-            0,
+    fn only_rich_message_unsupported_triggers_the_cooldown() {
+        let unsupported = anyhow::Error::new(vaegram::Error::Rpc(vaegram::RpcError::new(
+            400,
+            "RICH_MESSAGE_UNSUPPORTED",
             None,
-            Some("attach://thumb_m0"),
-            true,
-        );
-        assert_eq!(value["type"], "document");
-        assert_eq!(value["media"], "attach://m0");
-        assert_eq!(value["thumbnail"], "attach://thumb_m0");
-        assert_eq!(value["disable_content_type_detection"], true);
-        assert!(value.get("width").is_none());
-        assert!(value.get("supports_streaming").is_none());
-    }
-
-    #[test]
-    fn video_media_object_keeps_dimensions_and_thumbnail() {
-        let value = rich_media_object(
-            RichMediaKind::Video,
-            "file-id",
-            1920,
-            1080,
-            Some(42),
-            Some("thumb-id"),
-            true,
-        );
-        assert_eq!(value["type"], "video");
-        assert_eq!(value["width"], 1920);
-        assert_eq!(value["height"], 1080);
-        assert_eq!(value["duration"], 42);
-        assert_eq!(value["supports_streaming"], true);
-        assert_eq!(value["thumbnail"], "thumb-id");
-        assert!(value.get("disable_content_type_detection").is_none());
-    }
-
-    #[test]
-    fn photo_media_object_omits_document_and_video_fields() {
-        let value = rich_media_object(
-            RichMediaKind::Photo,
-            "file-id",
-            10,
-            20,
+        )));
+        assert!(is_unsupported_error(&unsupported));
+        let forbidden = anyhow::Error::new(vaegram::Error::Rpc(vaegram::RpcError::new(
+            403,
+            "CHAT_WRITE_FORBIDDEN",
             None,
-            Some("unused"),
-            true,
-        );
-        assert_eq!(value["type"], "photo");
-        assert!(value.get("width").is_none());
-        assert!(value.get("thumbnail").is_none());
-        assert!(value.get("disable_content_type_detection").is_none());
-    }
-
-    #[tokio::test]
-    async fn sends_json_payload_to_the_expected_method_url() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 16 * 1024];
-            let mut data = Vec::new();
-            loop {
-                let n = socket.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                data.extend_from_slice(&buf[..n]);
-                if let Some(head_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&data[..head_end]);
-                    let content_length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    if data.len() >= head_end + 4 + content_length {
-                        break;
-                    }
-                }
-            }
-            let request = String::from_utf8_lossy(&data);
-            assert!(
-                request.starts_with("POST /bot123:abc/sendRichMessage HTTP/1.1"),
-                "unexpected request line: {request}"
-            );
-            assert!(request.contains("\"chat_id\":42"));
-            assert!(request.contains("\"html\":\"hello\""));
-            assert!(request.contains("\"id\":\"m0\""));
-            assert!(request.contains("\"media\":{\"media\":\"file-id\",\"type\":\"photo\"}"));
-            assert!(request.contains("\"reply_parameters\""));
-            assert!(request.contains("\"message_id\":9"));
-
-            let body = r#"{"ok":true,"result":{"message_id":7,"date":1770000000,"chat":{"id":42,"type":"channel","title":"t"}}}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        });
-
-        let client = reqwest_bot::Client::builder().no_proxy().build().unwrap();
-        let bot = Bot::with_client("123:abc", client)
-            .set_api_url(format!("http://{addr}").parse().unwrap());
-        let message = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            send_rich_message(
-                &bot,
-                42,
-                "hello".into(),
-                vec![RichMedia {
-                    id: "m0".into(),
-                    kind: RichMediaKind::Photo,
-                    source: RichMediaSource::FileId("file-id".into()),
-                    thumbnail: None,
-                    width: 0,
-                    height: 0,
-                    duration: None,
-                    disable_content_type_detection: false,
-                }],
-                Some(MessageId(9)),
-            ),
-        )
-        .await
-        .expect("client timed out")
-        .unwrap();
-        assert_eq!(message.id.0, 7);
-        tokio::time::timeout(std::time::Duration::from_secs(5), server)
-            .await
-            .expect("server timed out")
-            .unwrap();
+        )));
+        assert!(!is_unsupported_error(&forbidden));
+        assert!(!is_unsupported_error(&anyhow::anyhow!("boom")));
     }
 
     #[test]
-    fn rich_unavailable_cooldowns_are_scoped_by_error_kind() {
+    fn mime_lookup_covers_common_rich_media_names() {
         assert_eq!(
-            unsupported_cooldown("Telegram API error 404: Not Found")
-                .unwrap()
-                .as_secs(),
-            30 * 60
+            mime_for_name("photo.JPG", RichMediaKind::Photo),
+            "image/jpeg"
+        );
+        assert_eq!(mime_for_name("clip.mp4", RichMediaKind::Video), "video/mp4");
+        assert_eq!(
+            mime_for_name("report.pdf", RichMediaKind::Document),
+            "application/pdf"
         );
         assert_eq!(
-            unsupported_cooldown("Telegram API error 404: unknown method")
-                .unwrap()
-                .as_secs(),
-            24 * 3600
+            mime_for_name("blob", RichMediaKind::Document),
+            "application/octet-stream"
         );
-        assert!(unsupported_cooldown("Telegram API error 400: bad request").is_none());
     }
 
-    #[test]
-    fn teloxide_message_parses_rich_message_response() {
-        let body = r#"{
-            "message_id": 42,
-            "date": 1770000000,
-            "chat": {"id": -1001234567890, "type": "channel", "title": "test"},
-            "rich_message": {
-                "blocks": [{"type": "paragraph", "text": "hello"}]
-            }
-        }"#;
-        let parsed: Message = serde_json::from_str(body).expect("rich response should parse");
-        assert_eq!(parsed.id.0, 42);
-        assert_eq!(parsed.chat.id.0, -1001234567890);
+    #[tokio::test]
+    async fn empty_rich_message_is_rejected_before_any_network_call() {
+        let (client, _recorder) = vaegram::Client::recording();
+        let err = send_rich_message(&client, 42, "   ".to_string(), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("empty rich message"));
     }
 }

@@ -56,7 +56,6 @@ pub enum MediaKind {
 }
 
 pub const MAX_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
-pub const MAX_VIDEO_OFFICIAL_BYTES: u64 = 49 * 1024 * 1024;
 pub const MAX_VIDEO_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_MEDIA_PER_ENTRY: usize = 30;
 const MAX_MEDIA_BYTES_PER_ENTRY: u64 = 200 * 1024 * 1024;
@@ -206,45 +205,16 @@ impl Drop for MediaReservation<'_> {
 
 const STORAGE_SUFFIX: &str = ".tgsr";
 
-#[derive(Debug, Clone)]
-pub struct MediaTransport {
-    local_api: bool,
-    local_prefix: Option<PathBuf>,
-    bot_prefix: Option<PathBuf>,
-}
+#[derive(Debug, Clone, Copy)]
+pub struct MediaTransport;
 
 impl MediaTransport {
-    pub fn new(cfg: &Config) -> Self {
-        let local_api = cfg.bot_api_url.is_some();
-        let use_file = local_api && !cfg.bot_api_media_dir.is_empty();
-        if use_file {
-            Self {
-                local_api,
-                local_prefix: Some(cfg.media_dir.clone()),
-                bot_prefix: Some(PathBuf::from(&cfg.bot_api_media_dir)),
-            }
-        } else {
-            Self {
-                local_api,
-                local_prefix: None,
-                bot_prefix: None,
-            }
-        }
-    }
-
-    pub fn bot_path(&self, local: &Path) -> Option<String> {
-        let lp = self.local_prefix.as_ref()?;
-        let bp = self.bot_prefix.as_ref()?;
-        let rel = local.strip_prefix(lp).ok()?;
-        Some(bp.join(rel).to_string_lossy().to_string())
+    pub fn new(_cfg: &Config) -> Self {
+        Self
     }
 
     pub fn max_download_bytes(&self) -> u64 {
-        if self.local_api {
-            MAX_VIDEO_FILE_BYTES
-        } else {
-            MAX_VIDEO_OFFICIAL_BYTES
-        }
+        MAX_VIDEO_FILE_BYTES
     }
 }
 

@@ -1,5 +1,5 @@
-use teloxide::prelude::*;
 use tracing::{error, warn};
+use vaegram::Client;
 
 use crate::db::{self, Db};
 use crate::i18n::{self, Lang};
@@ -10,7 +10,7 @@ use crate::push;
 use crate::state::AppState;
 
 pub(super) struct SendSuccessCtx<'a> {
-    pub bot: &'a Bot,
+    pub bot: &'a Client,
     pub state: &'a AppState,
     pub chat_id: &'a str,
     pub feed_url: &'a str,

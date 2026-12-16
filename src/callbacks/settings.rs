@@ -1,5 +1,4 @@
-use teloxide::prelude::*;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
+use super::*;
 
 use super::wire;
 use super::wire::CallbackOp;
@@ -14,7 +13,7 @@ use crate::ui::{
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_settings_page(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     chat_id: &str,
     state: &AppState,
@@ -93,7 +92,7 @@ struct OptionPageSpec {
 }
 
 async fn render_option_page(
-    bot: &Bot,
+    bot: &Client,
     target: &PageTarget<'_>,
     spec: &OptionPageSpec,
     lang: Lang,
@@ -144,7 +143,7 @@ async fn render_option_page(
 }
 
 pub(super) async fn render_settings_interval(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     chat_id: &str,
     state: &AppState,
@@ -185,7 +184,7 @@ pub(super) async fn render_settings_interval(
 }
 
 pub(super) async fn render_settings_mode(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     chat_id: &str,
     state: &AppState,
@@ -222,7 +221,7 @@ pub(super) async fn render_settings_mode(
 }
 
 pub(super) async fn render_settings_source(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     chat_id: &str,
     state: &AppState,
@@ -305,7 +304,7 @@ fn source_display_value(s: &str) -> &'static str {
 }
 
 pub(super) async fn render_feed_interval(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     sub_id: i64,
     state: &AppState,
@@ -350,7 +349,7 @@ pub(super) async fn render_feed_interval(
 }
 
 pub(super) async fn render_feed_mode(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     sub_id: i64,
     state: &AppState,
@@ -391,7 +390,7 @@ pub(super) async fn render_feed_mode(
 }
 
 pub(super) async fn render_feed_source(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     sub_id: i64,
     state: &AppState,
@@ -429,7 +428,7 @@ pub(super) async fn render_feed_source(
 }
 
 async fn load_feed_ctx(
-    bot: &Bot,
+    bot: &Client,
     target: &PageTarget<'_>,
     sub_id: i64,
     state: &AppState,

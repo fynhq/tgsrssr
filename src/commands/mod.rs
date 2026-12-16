@@ -1,9 +1,10 @@
 //! Command handlers, parsing and permission/ownership checks.
 mod fetch;
 
-use teloxide::prelude::*;
-use teloxide::types::ParseMode;
-use teloxide::utils::command::BotCommands;
+use crate::errors::ResponseResult;
+use vaegram::enums::ParseMode;
+use vaegram::types::{BotCommand, Message, MessageOrigin};
+use vaegram::Client;
 
 use crate::db;
 use crate::fetcher;
@@ -12,30 +13,62 @@ use crate::push::{self, ContentMode};
 use crate::state::AppState;
 use crate::try_or_reply;
 
-#[derive(BotCommands, Clone)]
-#[command(
-    rename_rule = "lowercase",
-    description = "RSS subscription bot commands"
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
-    #[command(description = "Help")]
     Start,
-    #[command(description = "Subscriptions")]
     Set,
-    #[command(description = "Subscription list")]
     List,
-    #[command(description = "Add subscription")]
     Sub,
-    #[command(description = "Test push")]
     Test,
-    #[command(description = "Find message source")]
     Find,
-    #[command(description = "Platform login")]
     Cookies,
-    #[command(description = "Get logs")]
     Loget,
-    #[command(description = "About")]
     About,
+}
+
+const COMMAND_SPECS: &[(&str, Command, &str)] = &[
+    ("start", Command::Start, "Help"),
+    ("set", Command::Set, "Subscriptions"),
+    ("list", Command::List, "Subscription list"),
+    ("sub", Command::Sub, "Add subscription"),
+    ("test", Command::Test, "Test push"),
+    ("find", Command::Find, "Find message source"),
+    ("cookies", Command::Cookies, "Platform login"),
+    ("loget", Command::Loget, "Get logs"),
+    ("about", Command::About, "About"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandParseError {
+    UnknownCommand,
+    WrongBotName,
+}
+
+impl Command {
+    pub fn parse(text: &str, bot_username: &str) -> Result<Self, CommandParseError> {
+        let first = text.split(' ').next().unwrap_or_default();
+        let mut split = first.split('@');
+        let command = split.next().unwrap_or_default();
+        match split.next() {
+            Some(bot) if bot.eq_ignore_ascii_case(bot_username) => {}
+            Some(_) => return Err(CommandParseError::WrongBotName),
+            None => {}
+        }
+        COMMAND_SPECS
+            .iter()
+            .find(|(name, _, _)| {
+                command.len() == name.len() + 1 && command.strip_prefix('/') == Some(*name)
+            })
+            .map(|(_, command, _)| *command)
+            .ok_or(CommandParseError::UnknownCommand)
+    }
+
+    pub fn bot_commands() -> Vec<BotCommand> {
+        COMMAND_SPECS
+            .iter()
+            .map(|(cmd, _, desc)| BotCommand::new(*cmd, *desc))
+            .collect()
+    }
 }
 
 pub fn menu_desc(lang: Lang, cmd: &str) -> Option<&'static str> {
@@ -57,7 +90,7 @@ pub fn menu_desc(lang: Lang, cmd: &str) -> Option<&'static str> {
 }
 
 fn cmd_args(msg: &Message) -> String {
-    let text = msg.text().unwrap_or_default();
+    let text = msg.text();
     match text.find(char::is_whitespace) {
         Some(idx) => text[idx..].trim().to_string(),
         None => String::new(),
@@ -67,18 +100,18 @@ fn cmd_args(msg: &Message) -> String {
 pub use crate::push::no_preview;
 
 pub async fn handle_command(
-    bot: Bot,
+    bot: Client,
     msg: Message,
     cmd: Command,
     state: AppState,
 ) -> ResponseResult<()> {
-    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
+    let user_id = msg.from_user.as_ref().map(|u| u.id).unwrap_or(0);
 
     if !state.config.is_allowed(user_id) {
         return Ok(());
     }
 
-    if !msg.chat.is_private() {
+    if !crate::ui::is_private_chat(&msg.chat) {
         return Ok(());
     }
 
@@ -123,7 +156,7 @@ pub async fn handle_command(
 
 pub async fn user_lang(state: &AppState, user_id: i64, msg: Option<&Message>) -> Lang {
     let code = msg
-        .and_then(|m| m.from.as_ref())
+        .and_then(|m| m.from_user.as_ref())
         .and_then(|u| u.language_code.as_deref());
     crate::langpref::resolve_lang(state, user_id, code).await
 }
@@ -138,12 +171,15 @@ fn about_text(lang: Lang) -> String {
 }
 
 async fn handle_start(
-    bot: &Bot,
+    bot: &Client,
     msg: &Message,
     state: &AppState,
     user_id: i64,
 ) -> ResponseResult<()> {
-    let code = msg.from.as_ref().and_then(|u| u.language_code.as_deref());
+    let code = msg
+        .from_user
+        .as_ref()
+        .and_then(|u| u.language_code.as_deref());
     let detected = Lang::from_language_code(code);
     let key = Lang::setting_key(user_id);
     let lang = match db::get_setting(&state.db, &key).await {
@@ -165,7 +201,7 @@ async fn handle_start(
 }
 
 async fn handle_set(
-    bot: &Bot,
+    bot: &Client,
     msg: &Message,
     state: &AppState,
     args: &str,
@@ -204,14 +240,10 @@ async fn handle_set(
     Ok(())
 }
 
-async fn send_chunks(
-    bot: &Bot,
-    chat_id: teloxide::types::ChatId,
-    chunks: &[String],
-) -> ResponseResult<()> {
-    let mut first_msg: Option<teloxide::types::MessageId> = None;
+async fn send_chunks(bot: &Client, chat_id: i64, chunks: &[String]) -> ResponseResult<()> {
+    let mut first_msg: Option<i32> = None;
     for (i, chunk) in chunks.iter().enumerate() {
-        match crate::push::send_chunk_with_retry(bot, chat_id.0, chunk, false, first_msg).await {
+        match crate::push::send_chunk_with_retry(bot, chat_id, chunk, false, first_msg).await {
             Ok(m) => {
                 if first_msg.is_none() {
                     first_msg = Some(m.id);
@@ -219,7 +251,7 @@ async fn send_chunks(
             }
             Err(e) => {
                 tracing::warn!(
-                    chat_id = chat_id.0,
+                    chat_id = chat_id,
                     failed_chunk = i,
                     total_chunks = chunks.len(),
                     error = %format!("{:#}", e),
@@ -233,7 +265,7 @@ async fn send_chunks(
 }
 
 async fn handle_list(
-    bot: &Bot,
+    bot: &Client,
     msg: &Message,
     state: &AppState,
     args: &str,
@@ -248,7 +280,7 @@ async fn handle_list(
             return Ok(());
         }
     };
-    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
+    let user_id = msg.from_user.as_ref().map(|u| u.id).unwrap_or(0);
     let chat_id = try_or_reply!(
         bot,
         msg.chat.id,
@@ -315,7 +347,7 @@ async fn handle_list(
 }
 
 async fn handle_sub(
-    bot: &Bot,
+    bot: &Client,
     msg: &Message,
     state: &AppState,
     args: &str,
@@ -333,7 +365,7 @@ async fn handle_sub(
             return Ok(());
         };
 
-    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
+    let user_id = msg.from_user.as_ref().map(|u| u.id).unwrap_or(0);
     let allow_trusted_private = state.config.trusted_private_allowed(user_id);
     let chat_id = try_or_reply!(
         bot,
@@ -583,17 +615,12 @@ async fn handle_sub(
     Ok(())
 }
 
-async fn test_report(
-    bot: &Bot,
-    chat: teloxide::types::ChatId,
-    progress_id: teloxide::types::MessageId,
-    text: String,
-) {
+async fn test_report(bot: &Client, chat: i64, progress_id: i32, text: String) {
     match bot.edit_message_text(chat, progress_id, text.clone()).await {
         Ok(_) => {}
         Err(e) => {
             tracing::info!(
-                chat_id = chat.0, message_id = progress_id.0, error = %e,
+                chat_id = chat, message_id = progress_id, error = %e,
                 "/test: result edit failed, sending a new message"
             );
             if let Err(e) = bot
@@ -601,14 +628,14 @@ async fn test_report(
                 .link_preview_options(no_preview())
                 .await
             {
-                tracing::warn!(chat_id = chat.0, error = %e, "/test: result fallback send failed");
+                tracing::warn!(chat_id = chat, error = %e, "/test: result fallback send failed");
             }
         }
     }
 }
 
 async fn handle_test(
-    bot: &Bot,
+    bot: &Client,
     msg: &Message,
     state: &AppState,
     args: &str,
@@ -633,7 +660,7 @@ async fn handle_test(
         return Ok(());
     }
 
-    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
+    let user_id = msg.from_user.as_ref().map(|u| u.id).unwrap_or(0);
     let allow_trusted_private = state.config.trusted_private_allowed(user_id);
     let chat_id = try_or_reply!(
         bot,
@@ -1068,7 +1095,6 @@ async fn handle_test(
             media: &prepared.items,
             meta,
         },
-        &transport,
     )
     .await;
 
@@ -1148,7 +1174,7 @@ async fn handle_test(
 }
 
 async fn handle_cookies(
-    bot: &Bot,
+    bot: &Client,
     msg: &Message,
     state: &AppState,
     lang: Lang,
@@ -1159,14 +1185,14 @@ async fn handle_cookies(
 }
 
 pub async fn handle_find(
-    bot: &Bot,
+    bot: &Client,
     msg: &Message,
     state: &AppState,
     args: &str,
     lang: Lang,
 ) -> ResponseResult<()> {
     let link = args.trim();
-    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
+    let user_id = msg.from_user.as_ref().map(|u| u.id).unwrap_or(0);
 
     let target: Option<(String, i64)> = if !link.is_empty() {
         match parse_tg_message_link(link) {
@@ -1233,11 +1259,11 @@ pub async fn handle_find(
             }
         }
     } else {
-        match msg.forward_origin() {
-            Some(teloxide::types::MessageOrigin::Channel {
+        match msg.forward_origin.as_deref() {
+            Some(MessageOrigin::Channel {
                 chat, message_id, ..
             }) => {
-                let cid = chat.id.0.to_string();
+                let cid = chat.id.to_string();
                 match db::can_manage_chat(&state.db, user_id, &cid).await {
                     Ok(true) => {}
                     Ok(false) => {
@@ -1258,7 +1284,7 @@ pub async fn handle_find(
                         return Ok(());
                     }
                 }
-                Some((cid, message_id.0 as i64))
+                Some((cid, i64::from(*message_id)))
             }
             Some(_) => {
                 bot.send_message(msg.chat.id, i18n::t(lang, "find_not_channel"))
@@ -1303,7 +1329,7 @@ pub async fn handle_find(
                 .await?;
         }
         Ok(None) => {
-            let is_forwarded_group_member = link.is_empty() && msg.media_group_id().is_some();
+            let is_forwarded_group_member = link.is_empty() && msg.media_group_id.is_some();
             if !is_forwarded_group_member {
                 bot.send_message(msg.chat.id, i18n::t(lang, "find_not_found"))
                     .await?;
@@ -1340,11 +1366,11 @@ fn parse_tg_message_link(link: &str) -> Option<(String, i64)> {
 pub use crate::push::retire_prompt;
 
 async fn load_sub_owned(
-    bot: &Bot,
+    bot: &Client,
     state: &AppState,
     user_id: i64,
     sub_id: i64,
-    chat: teloxide::types::ChatId,
+    chat: i64,
     prompt_msg_id: i32,
     lang: Lang,
 ) -> Option<db::SubRow> {
@@ -1387,14 +1413,14 @@ async fn load_sub_owned(
 }
 
 pub async fn handle_pending_op(
-    bot: &Bot,
+    bot: &Client,
     msg: &Message,
     state: &AppState,
     op: crate::state::PendingOp,
     text: &str,
 ) -> ResponseResult<()> {
     let text = text.trim();
-    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
+    let user_id = msg.from_user.as_ref().map(|u| u.id).unwrap_or(0);
     let lang = user_lang(state, user_id, Some(msg)).await;
 
     let op_name = match &op {
@@ -1453,10 +1479,7 @@ pub async fn handle_pending_op(
                     .await;
                     crate::ui::render_feed_page(
                         bot,
-                        crate::ui::PageTarget::EditMessage(
-                            msg.chat.id,
-                            teloxide::types::MessageId(panel_msg_id),
-                        ),
+                        crate::ui::PageTarget::EditMessage(msg.chat.id, panel_msg_id),
                         sub_id,
                         state,
                         ch_page,
@@ -1522,10 +1545,7 @@ pub async fn handle_pending_op(
                     .await;
                     crate::ui::render_cookies_panel(
                         bot,
-                        crate::ui::PageTarget::EditMessage(
-                            msg.chat.id,
-                            teloxide::types::MessageId(panel_msg_id),
-                        ),
+                        crate::ui::PageTarget::EditMessage(msg.chat.id, panel_msg_id),
                         state,
                         lang,
                     )
@@ -1615,10 +1635,7 @@ pub async fn handle_pending_op(
                     retire_prompt(bot, msg.chat.id, prompt_msg_id, &status).await;
                     crate::ui::render_feed_filter(
                         bot,
-                        crate::ui::PageTarget::EditMessage(
-                            msg.chat.id,
-                            teloxide::types::MessageId(panel_msg_id),
-                        ),
+                        crate::ui::PageTarget::EditMessage(msg.chat.id, panel_msg_id),
                         sub_id,
                         state,
                         ch_page,
@@ -1698,15 +1715,12 @@ async fn resolve_chat_id(
 }
 
 async fn handle_loget(
-    bot: &Bot,
+    bot: &Client,
     msg: &Message,
     state: &AppState,
     args: &str,
     lang: Lang,
 ) -> ResponseResult<()> {
-    use teloxide::requests::Requester;
-    use teloxide::types::InputFile;
-
     let date = args.trim();
     if date.len() != 10
         || !date.chars().enumerate().all(|(i, c)| {
@@ -1773,8 +1787,9 @@ async fn handle_loget(
         return Ok(());
     }
 
-    let input = InputFile::file(path.clone()).file_name(filename.clone());
-    bot.send_document(msg.chat.id, input).await?;
+    bot.send_document(msg.chat.id, path.as_path())
+        .file_name(filename)
+        .await?;
     Ok(())
 }
 
@@ -1819,6 +1834,45 @@ mod tests {
         assert_eq!(menu_desc(Lang::Zh, "/set"), Some("订阅管理"));
         assert_eq!(menu_desc(Lang::Zh, "/nope"), None);
         assert_eq!(menu_desc(Lang::En, "/set"), None);
+    }
+
+    #[test]
+    fn command_parse_matches_expected_semantics() {
+        assert_eq!(Command::parse("/sub https://a", "bot"), Ok(Command::Sub));
+        assert_eq!(
+            Command::parse("/sub@bot https://a", "BOT"),
+            Ok(Command::Sub)
+        );
+        assert_eq!(Command::parse("/about", ""), Ok(Command::About));
+        assert_eq!(
+            Command::parse("/sub@other https://a", "bot"),
+            Err(CommandParseError::WrongBotName)
+        );
+        assert_eq!(
+            Command::parse("/nope", "bot"),
+            Err(CommandParseError::UnknownCommand)
+        );
+        assert_eq!(
+            Command::parse("/START", "bot"),
+            Err(CommandParseError::UnknownCommand)
+        );
+        assert_eq!(
+            Command::parse("hello", "bot"),
+            Err(CommandParseError::UnknownCommand)
+        );
+        assert_eq!(
+            Command::parse("/sub\targ", "bot"),
+            Err(CommandParseError::UnknownCommand)
+        );
+        let cmds: Vec<(String, String)> = Command::bot_commands()
+            .into_iter()
+            .map(|c| (c.command, c.description))
+            .collect();
+        assert_eq!(cmds.first().map(|c| c.0.as_str()), Some("start"));
+        assert_eq!(cmds.last().map(|c| c.0.as_str()), Some("about"));
+        assert!(cmds
+            .iter()
+            .any(|(c, d)| c == "cookies" && d == "Platform login"));
     }
 
     #[test]

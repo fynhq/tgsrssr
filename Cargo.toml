@@ -7,13 +7,10 @@ description = "Telegram's RSS Rust — RSS subscription Telegram bot (Rust)"
 license = "MIT"
 
 [dependencies]
-# Bot framework
-# Note: teloxide 0.17 has no "sqlite-storage" feature (it's sqlite-storage-rustls).
-# Dialogue storage is not used in current code, so the feature is omitted.
-# default-features disabled to avoid native-tls (openssl-sys); using rustls instead.
-teloxide = { version = "0.17.0", default-features = false, features = [
-    "macros",
-    "rustls",
+# Bot framework (MTProto, pinned to the audited 0.4.x line; unstable-raw is used
+# only for the raw TL calls in richmsg.rs).
+vaegram = { version = "=0.4.0", default-features = false, features = [
+    "unstable-raw",
 ] }
 
 # RSS parsing
@@ -21,23 +18,14 @@ feed-rs = "3.1.0"
 
 # HTTP client
 # Note: reqwest 0.13 renamed "rustls-tls" to "rustls"; rustls-no-provider is
-# used so the ring provider can be shared with reqwest 0.12 (installed in main).
+# used so the ring provider can be installed once in main.
 reqwest = { version = "0.13.5", features = [
     "socks",
     "rustls-no-provider",
     "stream",
 ], default-features = false }
 
-# teloxide 0.17 pins reqwest 0.12; the bot client we inject must match it.
-reqwest_bot = { package = "reqwest", version = "0.12.28", default-features = false, features = [
-    "rustls-tls",
-    "socks",
-    # Streamed multipart parts (rich messages read media from disk chunk by
-    # chunk instead of loading whole files into memory).
-    "stream",
-] }
-
-# Crypto provider for both rustls clients. reqwest 0.13 is built with
+# Crypto provider for reqwest's rustls client. reqwest is built with
 # rustls-no-provider, so ring must be installed before any client is built.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
@@ -65,7 +53,6 @@ tokio = { version = "1.54.2", features = [
     "parking_lot",
 ] }
 tokio-cron-scheduler = "0.15.1"
-dptree = "0.5.1"
 
 # Image dimension probing (media classification: photo vs document)
 imagesize = "0.15.0"

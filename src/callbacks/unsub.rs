@@ -1,5 +1,4 @@
-use teloxide::prelude::*;
-use teloxide::types::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
+use super::*;
 use tracing::{info, warn};
 
 use super::wire;
@@ -8,11 +7,14 @@ use crate::db;
 use crate::i18n::{self, Lang};
 use crate::push::no_preview;
 use crate::state::AppState;
-use crate::ui::{chat_display_title, deliver, deliver_error_page, nav_row, paginate, PageTarget};
+use crate::ui::{
+    callback_message_location, chat_display_title, deliver, deliver_error_page, nav_row, paginate,
+    PageTarget,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_unsub_callback(
-    bot: &Bot,
+    bot: &Client,
     q: &CallbackQuery,
     state: &AppState,
     sub_id: i64,
@@ -21,8 +23,8 @@ pub(super) async fn handle_unsub_callback(
     chlist_page: usize,
     lang: Lang,
 ) -> ResponseResult<()> {
-    let qid = q.id.clone();
-    let Some(sub) = fetch_sub_or_toast(state, bot, qid.clone(), sub_id, lang).await else {
+    let qid = q.id;
+    let Some(sub) = fetch_sub_or_toast(state, bot, qid, sub_id, lang).await else {
         return Ok(());
     };
 
@@ -35,7 +37,7 @@ pub(super) async fn handle_unsub_callback(
     let chat_id = sub.chat_id.clone();
 
     if let Err(e) = db::delete_subscription(&state.db, sub_id).await {
-        bot.answer_callback_query(qid.clone())
+        bot.answer_callback_query(qid)
             .text(toast_text(i18n::t(lang, "op_failed").replacen(
                 "{:#}",
                 &format!("{:#}", e),
@@ -48,8 +50,8 @@ pub(super) async fn handle_unsub_callback(
 
     info!(sub_id = sub_id, feed = %feed_url, "subscription removed");
 
-    let chat = q.message.as_ref().map(|m| m.chat().id);
-    bot.answer_callback_query(qid.clone()).await.ok();
+    let chat = callback_message_location(q).map(|(chat, _)| chat.id);
+    bot.answer_callback_query(qid).await.ok();
     if let Some(chat) = chat {
         let href = crate::push::escape_attr(&feed_url);
         let name_html = crate::push::escape_html(&name);
@@ -78,7 +80,7 @@ pub(super) async fn handle_unsub_callback(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_unsub_panel(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     chat_id: &str,
     state: &AppState,
@@ -153,7 +155,7 @@ pub(super) async fn render_unsub_panel(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_unsub_all_confirm(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     chat_id: &str,
     state: &AppState,
@@ -221,7 +223,7 @@ impl Drop for UnsubAllGuard<'_> {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_unsub_all_callback(
-    bot: &Bot,
+    bot: &Client,
     q: &CallbackQuery,
     state: &AppState,
     chat_id: &str,
@@ -230,12 +232,12 @@ pub(super) async fn handle_unsub_all_callback(
     chlist_page: usize,
     lang: Lang,
 ) -> ResponseResult<()> {
-    let qid = q.id.clone();
+    let qid = q.id;
 
     let subs = match db::get_subscriptions(&state.db, chat_id).await {
         Ok(s) => s,
         Err(e) => {
-            bot.answer_callback_query(qid.clone())
+            bot.answer_callback_query(qid)
                 .text(toast_text(i18n::t(lang, "op_failed").replacen(
                     "{:#}",
                     &format!("{:#}", e),
@@ -248,17 +250,15 @@ pub(super) async fn handle_unsub_all_callback(
     };
 
     if subs.is_empty() {
-        bot.answer_callback_query(qid.clone())
+        bot.answer_callback_query(qid)
             .text(i18n::t(lang, "unsub_no_subs"))
             .await
             .ok();
         return Ok(());
     }
 
-    let key = q
-        .message
-        .as_ref()
-        .map(|m| (m.chat().id.0, m.id().0))
+    let key = callback_message_location(q)
+        .map(|(chat, mid)| (chat.id, mid))
         .unwrap_or((0, 0));
     let duplicate = {
         let mut inflight = state
@@ -268,7 +268,7 @@ pub(super) async fn handle_unsub_all_callback(
         !inflight.insert(key)
     };
     if duplicate {
-        bot.answer_callback_query(qid.clone())
+        bot.answer_callback_query(qid)
             .text(i18n::t(lang, "unsuball_dup"))
             .await
             .ok();
@@ -276,19 +276,19 @@ pub(super) async fn handle_unsub_all_callback(
     }
     let _inflight_guard = UnsubAllGuard { state, key };
 
-    if let Some(m) = q.message.as_ref() {
+    if let Some((chat, mid)) = callback_message_location(q) {
         if let Err(e) = bot
-            .edit_message_text(m.chat().id, m.id(), i18n::t(lang, "unsuball_processing"))
+            .edit_message_text(chat.id, mid, i18n::t(lang, "unsuball_processing"))
             .await
         {
-            warn!(chat_id = %m.chat().id, error = %e, "unsuball: processing edit failed; continuing with deletion");
+            warn!(chat_id = %chat.id, error = %e, "unsuball: processing edit failed; continuing with deletion");
         }
     }
 
-    let target_chat = match q.message.as_ref().map(|m| m.chat().id) {
+    let target_chat = match callback_message_location(q).map(|(chat, _)| chat.id) {
         Some(t) => t,
         None => {
-            bot.answer_callback_query(qid.clone())
+            bot.answer_callback_query(qid)
                 .text(i18n::t(lang, "unsuball_no_target"))
                 .await
                 .ok();
@@ -306,7 +306,7 @@ pub(super) async fn handle_unsub_all_callback(
                 error = format!("{:#}", e),
                 "failed to delete all subscriptions (transaction rolled back)"
             );
-            bot.answer_callback_query(qid.clone())
+            bot.answer_callback_query(qid)
                 .text(toast_text(i18n::t(lang, "op_failed").replacen(
                     "{:#}",
                     &format!("{:#}", e),
@@ -341,7 +341,7 @@ pub(super) async fn handle_unsub_all_callback(
         "all subscriptions removed"
     );
 
-    bot.answer_callback_query(qid.clone()).await.ok();
+    bot.answer_callback_query(qid).await.ok();
     let title_html = crate::push::format_chat_title_html(&title, chat_id);
     let chat_html = crate::push::format_chat_id_html(chat_id);
     let count_s = count.to_string();
@@ -358,18 +358,18 @@ pub(super) async fn handle_unsub_all_callback(
         warn!(chat_id = chat_id, error = %e, "failed to send unsubscribe-all notice (deletion already committed)");
     }
 
-    if let Some(m) = q.message.as_ref() {
+    if let Some((chat, mid)) = callback_message_location(q) {
         let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
             i18n::t(lang, "unsuball_view"),
             wire::channel(chat_id, ch_page, chlist_page),
         )]]);
         if let Err(e) = bot
-            .edit_message_text(m.chat().id, m.id(), i18n::t(lang, "closed"))
+            .edit_message_text(chat.id, mid, i18n::t(lang, "closed"))
             .reply_markup(kb.clone())
             .await
         {
             if let Err(send_err) = bot
-                .send_message(m.chat().id, i18n::t(lang, "closed"))
+                .send_message(chat.id, i18n::t(lang, "closed"))
                 .reply_markup(kb)
                 .await
             {
@@ -382,7 +382,7 @@ pub(super) async fn handle_unsub_all_callback(
             }
         }
     } else {
-        bot.answer_callback_query(qid.clone())
+        bot.answer_callback_query(qid)
             .text(i18n::t(lang, "unsuball_toast").replacen("{}", &count.to_string(), 1))
             .await?;
     }

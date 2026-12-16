@@ -14,7 +14,9 @@ pub const LONG_IMAGE_ASPECT_RATIO: f64 = 8.0;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub token: String,
-    pub bot_api_url: Option<String>,
+    pub tg_api_id: i32,
+    pub tg_api_hash: String,
+    pub session_path: PathBuf,
     pub bot_proxy: Option<String>,
     pub allowed_user_ids: Vec<i64>,
     pub admin_user_id: i64,
@@ -37,8 +39,6 @@ pub struct Config {
     pub rss_trusted_private_hosts: Vec<String>,
     pub rss_trusted_private_scope: TrustedPrivateScope,
 
-    pub bot_api_media_dir: String,
-
     pub img_relay_base_url: String,
     pub img_relay_domains: Vec<String>,
 
@@ -52,10 +52,10 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        let token = std::env::var("TELOXIDE_TOKEN")
-            .map_err(|_| anyhow::anyhow!("TELOXIDE_TOKEN is required"))?;
-
-        let bot_api_url = std::env::var("BOT_API_URL").ok().filter(|s| !s.is_empty());
+        let token = validate_bot_token(&required_env("BOT_TOKEN")?)?;
+        let tg_api_id = parse_api_id(&required_env("TG_API_ID")?)?;
+        let tg_api_hash = required_env("TG_API_HASH")?;
+        let session_path = PathBuf::from(env_or("TG_SESSION_PATH", "data/tgsrssr.session"));
         let bot_proxy = std::env::var("BOT_PROXY").ok().filter(|s| !s.is_empty());
 
         let allowed_user_ids = parse_id_list("ALLOWED_USER_IDS");
@@ -64,7 +64,6 @@ impl Config {
         let db_path = PathBuf::from(env_or("DB_PATH", "data/rss_bot.db"));
         let media_dir = PathBuf::from(env_or("MEDIA_DIR", "media"));
         let log_dir = PathBuf::from(env_or("LOG_DIR", "logs"));
-        let bot_api_media_dir = env_or("BOT_API_MEDIA_DIR", "/var/lib/telegram-bot-api-media");
 
         let rss_proxy = std::env::var("RSS_PROXY").ok().filter(|s| !s.is_empty());
         let rss_no_proxy = split_host_list("RSS_NO_PROXY", false);
@@ -77,14 +76,15 @@ impl Config {
 
         Ok(Self {
             token,
-            bot_api_url,
+            tg_api_id,
+            tg_api_hash,
+            session_path,
             bot_proxy,
             allowed_user_ids,
             admin_user_id,
             db_path,
             media_dir,
             log_dir,
-            bot_api_media_dir,
             media_max_size_gb: clamp_warn(
                 "MEDIA_MAX_SIZE_GB",
                 env_parse_or("MEDIA_MAX_SIZE_GB", 10u64),
@@ -215,6 +215,39 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+fn required_env(key: &str) -> anyhow::Result<String> {
+    let value = env_or(key, "");
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(anyhow::anyhow!("{} is required", key));
+    }
+    Ok(value.to_string())
+}
+
+fn validate_bot_token(raw: &str) -> anyhow::Result<String> {
+    let token = raw.trim();
+    let Some((bot_id, secret)) = token.split_once(':') else {
+        return Err(anyhow::anyhow!(
+            "BOT_TOKEN must be a BotFather token in the form <bot_id>:<secret>"
+        ));
+    };
+    if bot_id.is_empty() || !bot_id.bytes().all(|b| b.is_ascii_digit()) || secret.is_empty() {
+        return Err(anyhow::anyhow!(
+            "BOT_TOKEN must be a BotFather token in the form <bot_id>:<secret>"
+        ));
+    }
+    Ok(token.to_string())
+}
+
+fn parse_api_id(raw: &str) -> anyhow::Result<i32> {
+    match raw.trim().parse::<i32>() {
+        Ok(id) if id > 0 => Ok(id),
+        _ => Err(anyhow::anyhow!(
+            "TG_API_ID must be a positive integer (from my.telegram.org)"
+        )),
+    }
+}
+
 pub(crate) fn host_in_list(host: &str, list: &[String]) -> bool {
     let host = host.trim_end_matches('.').to_lowercase();
     list.iter().any(|entry| {
@@ -330,7 +363,8 @@ fn validate_single_admin(ids: Vec<i64>) -> anyhow::Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        host_in_list, host_matches_exact, is_allowed_by_ids, parse_bool, validate_single_admin,
+        host_in_list, host_matches_exact, is_allowed_by_ids, parse_api_id, parse_bool,
+        validate_bot_token, validate_single_admin,
     };
 
     #[test]
@@ -353,6 +387,19 @@ mod tests {
         assert!(!host_matches_exact("cdn.example.com", &list));
         assert!(host_in_list("cdn.example.com", &list));
         assert!(host_in_list("example.com.", &list));
+    }
+
+    #[test]
+    fn bot_token_requires_digits_colon_secret() {
+        assert_eq!(
+            validate_bot_token(" 123456:ABC-DEF ").unwrap(),
+            "123456:ABC-DEF"
+        );
+        for bad in ["", "123456", ":secret", "abc:secret", "123456:"] {
+            assert!(validate_bot_token(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_api_id(" 12345 ").unwrap(), 12345);
+        assert!(parse_api_id("0").is_err());
     }
 
     #[test]

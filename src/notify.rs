@@ -1,36 +1,35 @@
-use teloxide::prelude::*;
-use teloxide::types::ChatId;
 use tracing::{error, warn};
+use vaegram::enums::ParseMode;
+use vaegram::types::LinkPreviewOptions;
+use vaegram::Client;
 
 use crate::db;
 use crate::i18n::{self, Lang};
 use crate::push;
-use crate::sendpolicy::{
-    error_chain_string, pace, SendRetryAction, SendRetryPolicy, SendRetryState,
-};
+use crate::sendpolicy::{pace, SendRetryAction, SendRetryPolicy, SendRetryState};
 use crate::state::AppState;
 
 async fn send_message_with_pace_flood(
-    bot: &Bot,
+    bot: &Client,
     chat_id: i64,
     text: &str,
     html: bool,
-    no_preview: &teloxide::types::LinkPreviewOptions,
-) -> Option<String> {
+    no_preview: &LinkPreviewOptions,
+) -> Option<anyhow::Error> {
     let mut retry = SendRetryState::new(SendRetryPolicy::FLOOD_ONLY, false, false);
     loop {
         pace(chat_id).await;
         let mut req = bot
-            .send_message(ChatId(chat_id), text)
+            .send_message(chat_id, text)
             .link_preview_options(no_preview.clone());
         if html {
-            req = req.parse_mode(teloxide::types::ParseMode::Html);
+            req = req.parse_mode(ParseMode::Html);
         }
         match req.await {
             Ok(_) => return None,
             Err(e) => {
-                let err_str = error_chain_string(&e);
-                match retry.next_action(&err_str) {
+                let err = anyhow::Error::new(e);
+                match retry.next_action(&err) {
                     SendRetryAction::RetryFlood { delay } => {
                         warn!(
                             chat_id = chat_id,
@@ -40,14 +39,14 @@ async fn send_message_with_pace_flood(
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    _ => return Some(err_str),
+                    _ => return Some(err),
                 }
             }
         }
     }
 }
 
-pub(crate) async fn notify_user_html(bot: &Bot, user_id: i64, html_msg: &str) -> bool {
+pub(crate) async fn notify_user_html(bot: &Client, user_id: i64, html_msg: &str) -> bool {
     let html_msg = push::normalize_blockquote_fold(html_msg);
     const NOTIFY_MAX_VISIBLE: usize = push::CHUNK_LIMIT;
     let html_msg = if push::visible_len(&html_msg) > NOTIFY_MAX_VISIBLE {
@@ -64,7 +63,7 @@ pub(crate) async fn notify_user_html(bot: &Bot, user_id: i64, html_msg: &str) ->
     let Some(first_err) = first_err else {
         return true;
     };
-    if first_err.contains("Forbidden") || first_err.contains("403") {
+    if crate::sendpolicy::is_forbidden_error(&first_err) {
         warn!(
             user = user_id,
             "NOTIFICATION UNDELIVERABLE: user has not started a private chat with the bot (or blocked it). \
@@ -75,12 +74,12 @@ pub(crate) async fn notify_user_html(bot: &Bot, user_id: i64, html_msg: &str) ->
     if crate::sendpolicy::is_ambiguous_send_error(&first_err) {
         warn!(
             user = user_id,
-            error = %first_err,
+            error = %format!("{:#}", first_err),
             "notification outcome uncertain; skipping plain-text fallback to avoid duplication"
         );
         return true;
     }
-    if first_err.contains("message is too long") {
+    if crate::sendpolicy::is_message_too_long(&first_err) {
         error!(
             user = user_id,
             "notification still too long after truncation; dropping fallback"
@@ -91,14 +90,24 @@ pub(crate) async fn notify_user_html(bot: &Bot, user_id: i64, html_msg: &str) ->
     let fallback_err = send_message_with_pace_flood(bot, user_id, &plain, false, &no_preview).await;
     match fallback_err {
         None => true,
-        Some(err_str) => {
-            error!(user = user_id, error = %err_str, "failed to notify user (html fallback also failed, first error: {})", first_err);
+        Some(err) => {
+            error!(
+                user = user_id,
+                error = %format!("{:#}", err),
+                "failed to notify user (html fallback also failed, first error: {:#})",
+                first_err
+            );
             false
         }
     }
 }
 
-pub(crate) async fn notify_owner_html(bot: &Bot, state: &AppState, chat_id: &str, html_msg: &str) {
+pub(crate) async fn notify_owner_html(
+    bot: &Client,
+    state: &AppState,
+    chat_id: &str,
+    html_msg: &str,
+) {
     match db::get_chat_owner(&state.db, chat_id).await {
         Ok(Some(owner)) => {
             if !state.config.is_allowed(owner) {
@@ -116,7 +125,7 @@ pub(crate) async fn notify_owner_html(bot: &Bot, state: &AppState, chat_id: &str
 }
 
 pub(crate) async fn notify_admins_html(
-    bot: &Bot,
+    bot: &Client,
     state: &AppState,
     build_msg: impl Fn(Lang) -> String,
 ) -> bool {
@@ -159,7 +168,7 @@ pub(crate) fn push_fail_msg(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn notify_oversized_video(
-    bot: &Bot,
+    bot: &Client,
     lang: Lang,
     owner_id: Option<i64>,
     chat_title: &str,
@@ -193,7 +202,7 @@ pub(crate) async fn notify_oversized_video(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn notify_oversized_videos(
-    bot: &Bot,
+    bot: &Client,
     lang: Lang,
     owner_id: Option<i64>,
     chat_title: &str,
@@ -219,7 +228,7 @@ pub(crate) async fn notify_oversized_videos(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn notify_download_failed(
-    bot: &Bot,
+    bot: &Client,
     lang: Lang,
     owner_id: Option<i64>,
     feed_title: &str,

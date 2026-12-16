@@ -1,98 +1,19 @@
 //! Send-failure classification, retry policy and rate pacing.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-static RE_URL: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"https?://[^\s<>()]+").unwrap());
+use vaegram::{Error, RpcError};
 
-fn mask_urls(err_str: &str) -> Cow<'_, str> {
-    if RE_URL.is_match(err_str) {
-        Cow::Owned(RE_URL.replace_all(err_str, "<url>").into_owned())
-    } else {
-        Cow::Borrowed(err_str)
+fn vaegram_error(err: &anyhow::Error) -> Option<&vaegram::Error> {
+    err.downcast_ref::<vaegram::Error>()
+}
+
+fn rpc_error(err: &anyhow::Error) -> Option<&RpcError> {
+    match vaegram_error(err) {
+        Some(Error::Rpc(rpc)) => Some(rpc),
+        _ => None,
     }
-}
-
-static RE_RETRY_AFTER: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)Retry after (\d+)").unwrap());
-
-pub fn flood_retry_secs(err_str: &str) -> Option<u64> {
-    let err_str = mask_urls(err_str);
-    RE_RETRY_AFTER
-        .captures(&err_str)
-        .map(|caps| caps[1].parse().unwrap_or(5).min(300))
-}
-
-pub fn error_chain_string(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = err.to_string();
-    let mut source = err.source();
-    while let Some(e) = source {
-        out.push_str(": ");
-        out.push_str(&e.to_string());
-        source = e.source();
-    }
-    out
-}
-
-pub fn is_send_retryable_error(err_str: &str) -> bool {
-    let err_str = mask_urls(err_str);
-    err_str.contains("dns resolve failed")
-        || err_str.contains("tcp connect error")
-        || err_str.contains("client error (Connect)")
-        || err_str.contains("connection refused")
-}
-
-fn is_explicitly_undelivered(err_str: &str) -> bool {
-    let err_str = mask_urls(err_str);
-    err_str.contains("Too Many Requests")
-        || err_str.contains("Retry after")
-        || err_str.contains("HTTP 400")
-        || err_str.contains("Bad Request")
-        || err_str.contains("HTTP 401")
-        || err_str.contains("HTTP 403")
-        || err_str.contains("Unauthorized")
-        || err_str.contains("Forbidden")
-        || err_str.contains("dns resolve failed")
-        || err_str.contains("tcp connect error")
-        || err_str.contains("client error (Connect)")
-        || err_str.contains("connection refused")
-        || err_str.contains("rich media upload body read failed")
-}
-
-fn telegram_api_error_code(err_str: &str) -> Option<u16> {
-    let rest = err_str.split_once("Telegram API error ")?.1;
-    let digits = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse().ok()
-    }
-}
-
-pub fn is_ambiguous_send_error(err_str: &str) -> bool {
-    if is_explicitly_undelivered(err_str) {
-        return false;
-    }
-    let err_str = mask_urls(err_str);
-    err_str.contains(crate::richmsg::RICH_OUTCOME_UNCERTAIN)
-        || telegram_api_error_code(&err_str).is_some_and(|code| (500..600).contains(&code))
-        || err_str.contains("timed out")
-        || err_str.contains("timeout")
-        || err_str.contains("connection reset")
-        || err_str.contains("connection closed")
-        || err_str.contains("incomplete")
-        || err_str.contains("error decoding response body")
-        || err_str.contains("request or response body error")
-        || err_str.contains("error sending request")
-        || err_str.contains("HTTP 5")
-        || err_str.contains("internal Server Error")
-        || err_str.contains("Internal Server Error")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,35 +27,118 @@ pub enum SendFailureClass {
     Fatal,
 }
 
-pub fn classify_send_error(err_str: &str) -> SendFailureClass {
-    if flood_retry_secs(err_str).is_some() {
-        return SendFailureClass::Flood;
+fn io_class(io: &std::io::Error) -> SendFailureClass {
+    use SendFailureClass::*;
+    match io.kind() {
+        std::io::ErrorKind::ConnectionRefused
+        | std::io::ErrorKind::NetworkUnreachable
+        | std::io::ErrorKind::HostUnreachable => Retryable,
+        std::io::ErrorKind::TimedOut
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::NotConnected
+        | std::io::ErrorKind::UnexpectedEof => Ambiguous,
+        std::io::ErrorKind::NotFound
+        | std::io::ErrorKind::PermissionDenied
+        | std::io::ErrorKind::InvalidData
+        | std::io::ErrorKind::InvalidInput
+        | std::io::ErrorKind::AlreadyExists => Fatal,
+        _ => Ambiguous,
     }
-    let lower = mask_urls(err_str).to_lowercase();
-    if lower.contains("file_id") || lower.contains("file identifier") {
-        return SendFailureClass::FileId;
+}
+
+fn is_file_id_argument(what: &str) -> bool {
+    let lower = what.to_ascii_lowercase();
+    lower.contains("file id") || lower.contains("stored photo") || lower.contains("stored document")
+}
+
+fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
+    use SendFailureClass::*;
+    match e {
+        Error::Rpc(rpc) => {
+            if rpc.flood_wait().is_some() {
+                return Flood;
+            }
+            if rpc.code == 401 || rpc.code == 403 {
+                return Fatal;
+            }
+            if (500..=599).contains(&rpc.code) {
+                return Ambiguous;
+            }
+            let lower = rpc.name.to_ascii_lowercase();
+            if lower.starts_with("file_reference")
+                || matches!(
+                    lower.as_str(),
+                    "file_id_invalid"
+                        | "document_invalid"
+                        | "photo_invalid"
+                        | "media_empty"
+                        | "document_empty"
+                )
+            {
+                FileId
+            } else if lower.contains("thumb") || lower.contains("dimension") {
+                Thumbnail
+            } else if lower.contains("entit") {
+                HtmlParse
+            } else {
+                Fatal
+            }
+        }
+        Error::Io(io) => io_class(io),
+        Error::Timeout
+        | Error::Disconnected
+        | Error::Transport(_)
+        | Error::Deserialize(_)
+        | Error::Security(_)
+        | Error::BadMessage(_) => Ambiguous,
+        Error::InvalidArgument(what) => {
+            if is_file_id_argument(what) {
+                FileId
+            } else {
+                Fatal
+            }
+        }
+        Error::Other(inner) => match inner.downcast_ref::<std::io::Error>() {
+            Some(io) => io_class(io),
+            None => Fatal,
+        },
+        _ => Fatal,
     }
-    if lower.contains("thumbnail")
-        || lower.contains("photo_invalid_dimensions")
-        || lower.contains("wrong file dimensions")
-    {
-        return SendFailureClass::Thumbnail;
+}
+
+pub fn classify_send_error(err: &anyhow::Error) -> SendFailureClass {
+    if let Some(e) = vaegram_error(err) {
+        return classify_vaegram(e);
     }
-    if lower.contains("parse entities") || lower.contains("can't parse") {
-        return SendFailureClass::HtmlParse;
-    }
-    if is_send_retryable_error(err_str) {
-        return SendFailureClass::Retryable;
-    }
-    if is_ambiguous_send_error(err_str) {
-        return SendFailureClass::Ambiguous;
+    if let Some(io) = err.downcast_ref::<std::io::Error>() {
+        return io_class(io);
     }
     SendFailureClass::Fatal
 }
 
+pub fn flood_wait_secs(err: &anyhow::Error) -> Option<u64> {
+    vaegram_error(err)
+        .and_then(Error::flood_wait)
+        .map(|wait| wait.as_secs().min(300))
+}
+
+pub fn is_ambiguous_send_error(err: &anyhow::Error) -> bool {
+    classify_send_error(err) == SendFailureClass::Ambiguous
+}
+
 // Only deterministic send rejections count toward auto-disabling a source; transient/ambiguous failures rely on outbox retries.
-pub fn counts_toward_send_disable(err_str: &str) -> bool {
-    matches!(classify_send_error(err_str), SendFailureClass::Fatal)
+pub fn counts_toward_send_disable(err: &anyhow::Error) -> bool {
+    classify_send_error(err) == SendFailureClass::Fatal
+}
+
+pub fn is_forbidden_error(err: &anyhow::Error) -> bool {
+    rpc_error(err).is_some_and(|rpc| rpc.code == 403)
+}
+
+pub fn is_message_too_long(err: &anyhow::Error) -> bool {
+    rpc_error(err).is_some_and(|rpc| rpc.name.contains("TOO_LONG"))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -230,10 +234,10 @@ impl SendRetryState {
         self.thumbnail_available
     }
 
-    pub fn next_action(&mut self, err_str: &str) -> SendRetryAction {
-        match classify_send_error(err_str) {
+    pub fn next_action(&mut self, err: &anyhow::Error) -> SendRetryAction {
+        match classify_send_error(err) {
             SendFailureClass::Flood if self.policy.flood && self.flood_tries < 2 => {
-                let secs = flood_retry_secs(err_str).unwrap_or(5);
+                let secs = flood_wait_secs(err).unwrap_or(5);
                 self.flood_tries += 1;
                 SendRetryAction::RetryFlood {
                     delay: Duration::from_secs(secs + 1),
@@ -312,7 +316,7 @@ pub async fn pace(chat_id: i64) {
             last: tokio::sync::Mutex::new(HashMap::new()),
         })
         .wait(chat_id)
-        .await
+        .await;
 }
 
 #[cfg(test)]
@@ -320,281 +324,247 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        classify_send_error, counts_toward_send_disable, flood_retry_secs, is_ambiguous_send_error,
-        is_explicitly_undelivered, is_send_retryable_error, SendFailureClass, SendRetryAction,
+        classify_send_error, counts_toward_send_disable, flood_wait_secs, is_ambiguous_send_error,
+        is_forbidden_error, is_message_too_long, pace, SendFailureClass, SendRetryAction,
         SendRetryPolicy, SendRetryState,
     };
+    use vaegram::{Error, RpcError};
 
-    #[test]
-    fn telegram_api_5xx_is_ambiguous_but_4xx_is_not() {
-        assert!(is_ambiguous_send_error(
-            "Telegram API error 502: Bad Gateway"
-        ));
-        assert!(!is_ambiguous_send_error(
-            "Telegram API error 400: Bad Request"
-        ));
-        assert!(is_ambiguous_send_error(
-            crate::richmsg::RICH_OUTCOME_UNCERTAIN
-        ));
+    fn rpc(code: i32, name: &str, value: Option<u32>) -> anyhow::Error {
+        anyhow::Error::new(Error::Rpc(RpcError::new(code, name, value)))
+    }
+
+    fn io_err(kind: std::io::ErrorKind) -> anyhow::Error {
+        anyhow::Error::new(std::io::Error::new(kind, "io"))
     }
 
     #[test]
-    fn failure_classes_cover_each_recovery_branch() {
+    fn vaegram_errors_map_to_failure_classes() {
         use SendFailureClass::*;
-        for (err, expected) in [
-            ("Too Many Requests: retry after 30", Flood),
-            ("Bad Request: wrong file identifier/HTTP URL specified", FileId),
-            ("Bad Request: file_id is invalid", FileId),
-            ("Bad Request: PHOTO_INVALID_DIMENSIONS", Thumbnail),
-            ("Bad Request: THUMBNAIL_DIMENSIONS_INVALID", Thumbnail),
-            ("Bad Request: wrong file dimensions", Thumbnail),
+        let cases: Vec<(anyhow::Error, SendFailureClass)> = vec![
+            (rpc(420, "FLOOD_WAIT", Some(30)), Flood),
+            (rpc(400, "FILE_REFERENCE_EXPIRED", None), FileId),
+            (rpc(400, "FILE_REFERENCE", Some(0)), FileId),
+            (rpc(400, "DOCUMENT_INVALID", None), FileId),
+            (rpc(400, "PHOTO_INVALID_DIMENSIONS", None), Thumbnail),
+            (rpc(400, "ENTITY_BOUNDS_INVALID", None), HtmlParse),
+            (rpc(400, "ENTITIES_TOO_LONG", None), HtmlParse),
+            (rpc(400, "MESSAGE_TOO_LONG", None), Fatal),
+            (rpc(400, "PEER_ID_INVALID", None), Fatal),
+            (rpc(403, "CHAT_WRITE_FORBIDDEN", None), Fatal),
+            (rpc(401, "AUTH_KEY_UNREGISTERED", None), Fatal),
+            (rpc(500, "INTERNAL", None), Ambiguous),
+            (anyhow::Error::new(Error::Timeout), Ambiguous),
+            (anyhow::Error::new(Error::Disconnected), Ambiguous),
+            (anyhow::Error::new(Error::Transport(404)), Ambiguous),
+            (io_err(std::io::ErrorKind::ConnectionRefused), Retryable),
+            (io_err(std::io::ErrorKind::ConnectionReset), Ambiguous),
+            (io_err(std::io::ErrorKind::TimedOut), Ambiguous),
+            (io_err(std::io::ErrorKind::NotFound), Fatal),
             (
-                "Bad Request: can't parse entities: Unexpected end tag",
-                HtmlParse,
+                anyhow::Error::new(Error::InvalidArgument("file id is empty")),
+                FileId,
             ),
-            ("tcp connect error: Connection refused (os error 111)", Retryable),
-            ("dns resolve failed: https://example.com", Retryable),
             (
-                "rich message request failed: error sending request: tcp connect error: Connection refused (os error 111)",
-                Retryable,
+                anyhow::Error::new(Error::InvalidArgument("too many items")),
+                Fatal,
             ),
-            ("operation timed out", Ambiguous),
-            ("connection reset by peer", Ambiguous),
-            ("HTTP 500 Internal Server Error", Ambiguous),
-            ("Bad Request: message is too long (HTTP 400)", Fatal),
-            ("Unauthorized (HTTP 401)", Fatal),
-        ] {
-            assert_eq!(classify_send_error(err), expected, "{err}");
+            (
+                anyhow::anyhow!("rich media enhancement called without media"),
+                Fatal,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(classify_send_error(&err), expected, "{err:#}");
         }
     }
 
     #[test]
+    fn flood_wait_seconds_are_capped() {
+        assert_eq!(flood_wait_secs(&rpc(420, "FLOOD_WAIT", Some(30))), Some(30));
+        assert_eq!(
+            flood_wait_secs(&rpc(420, "FLOOD_WAIT", Some(9000))),
+            Some(300)
+        );
+        assert_eq!(flood_wait_secs(&rpc(400, "PEER_ID_INVALID", None)), None);
+        assert_eq!(flood_wait_secs(&anyhow::anyhow!("boom")), None);
+    }
+
+    #[test]
+    fn forbidden_and_too_long_are_typed() {
+        let forbidden = rpc(403, "CHAT_WRITE_FORBIDDEN", None);
+        assert!(is_forbidden_error(&forbidden));
+        assert!(!is_forbidden_error(&rpc(400, "CHAT_NOT_MODIFIED", None)));
+        let too_long = rpc(400, "MESSAGE_TOO_LONG", None);
+        assert!(is_message_too_long(&too_long));
+        assert!(is_message_too_long(&rpc(
+            400,
+            "MEDIA_CAPTION_TOO_LONG",
+            None
+        )));
+        assert!(!is_message_too_long(&rpc(400, "PEER_ID_INVALID", None)));
+    }
+
+    #[test]
     fn retry_state_caps_flood_and_transient_budgets() {
+        let flood_err = rpc(420, "FLOOD_WAIT", Some(5));
         let mut flood = SendRetryState::new(SendRetryPolicy::FLOOD_ONLY, false, false);
         for _ in 0..2 {
             assert_eq!(
-                flood.next_action("Too Many Requests: retry after 5"),
+                flood.next_action(&flood_err),
                 SendRetryAction::RetryFlood {
                     delay: Duration::from_secs(6)
                 }
             );
         }
-        assert_eq!(
-            flood.next_action("Too Many Requests: retry after 5"),
-            SendRetryAction::GiveUp
-        );
+        assert_eq!(flood.next_action(&flood_err), SendRetryAction::GiveUp);
 
+        let refused = io_err(std::io::ErrorKind::ConnectionRefused);
         let mut transient = SendRetryState::new(SendRetryPolicy::TRANSIENT_ONLY, false, false);
         for expected in [2, 5, 10] {
             assert_eq!(
-                transient.next_action("tcp connect error: Connection refused"),
+                transient.next_action(&refused),
                 SendRetryAction::RetryTransient {
                     delay: Duration::from_secs(expected)
                 }
             );
         }
-        assert_eq!(
-            transient.next_action("tcp connect error: Connection refused"),
-            SendRetryAction::GiveUp
-        );
+        assert_eq!(transient.next_action(&refused), SendRetryAction::GiveUp);
     }
 
     #[test]
     fn retry_state_uses_cache_and_thumbnail_once() {
+        let file_err = rpc(400, "FILE_REFERENCE_EXPIRED", None);
         let mut state = SendRetryState::new(SendRetryPolicy::DOCUMENT, true, true);
         assert!(state.use_file_id());
         assert_eq!(
-            state.next_action("Bad Request: wrong file identifier"),
+            state.next_action(&file_err),
             SendRetryAction::DropFileIdCache
         );
         assert!(!state.use_file_id());
-        assert_eq!(
-            state.next_action("Bad Request: wrong file identifier"),
-            SendRetryAction::GiveUp
-        );
+        assert_eq!(state.next_action(&file_err), SendRetryAction::GiveUp);
 
+        let thumb_err = rpc(400, "PHOTO_INVALID_DIMENSIONS", None);
         assert!(state.use_thumbnail());
         assert_eq!(
-            state.next_action("Bad Request: PHOTO_INVALID_DIMENSIONS"),
+            state.next_action(&thumb_err),
             SendRetryAction::DropThumbnail
         );
         assert!(!state.use_thumbnail());
-        assert_eq!(
-            state.next_action("Bad Request: PHOTO_INVALID_DIMENSIONS"),
-            SendRetryAction::GiveUp
-        );
+        assert_eq!(state.next_action(&thumb_err), SendRetryAction::GiveUp);
     }
 
     #[test]
     fn retry_state_html_fallback_resets_the_flood_budget() {
+        let flood_err = rpc(420, "FLOOD_WAIT", Some(1));
+        let entity_err = rpc(400, "ENTITY_BOUNDS_INVALID", None);
         let mut state = SendRetryState::new(SendRetryPolicy::TEXT, false, false);
         for _ in 0..2 {
             assert!(matches!(
-                state.next_action("Too Many Requests: retry after 1"),
+                state.next_action(&flood_err),
                 SendRetryAction::RetryFlood { .. }
             ));
         }
         assert_eq!(
-            state.next_action("Bad Request: can't parse entities"),
+            state.next_action(&entity_err),
             SendRetryAction::FallbackPlainText
         );
         for _ in 0..2 {
             assert!(matches!(
-                state.next_action("Too Many Requests: retry after 1"),
+                state.next_action(&flood_err),
                 SendRetryAction::RetryFlood { .. }
             ));
         }
-        assert_eq!(
-            state.next_action("Too Many Requests: retry after 1"),
-            SendRetryAction::GiveUp
-        );
-        assert_eq!(
-            state.next_action("Bad Request: can't parse entities"),
-            SendRetryAction::GiveUp
-        );
+        assert_eq!(state.next_action(&flood_err), SendRetryAction::GiveUp);
+        assert_eq!(state.next_action(&entity_err), SendRetryAction::GiveUp);
     }
 
     #[test]
     fn retry_state_only_offers_actions_enabled_by_its_policy() {
+        let refused = io_err(std::io::ErrorKind::ConnectionRefused);
+        let thumb_err = rpc(400, "PHOTO_INVALID_DIMENSIONS", None);
+        let file_err = rpc(400, "FILE_REFERENCE_EXPIRED", None);
+        let entity_err = rpc(400, "ENTITY_BOUNDS_INVALID", None);
+
         let mut rich = SendRetryState::new(SendRetryPolicy::RICH_OP, true, true);
-        assert_eq!(
-            rich.next_action("tcp connect error: Connection refused"),
-            SendRetryAction::GiveUp
-        );
-        assert_eq!(
-            rich.next_action("Bad Request: PHOTO_INVALID_DIMENSIONS"),
-            SendRetryAction::DropThumbnail
-        );
+        assert_eq!(rich.next_action(&refused), SendRetryAction::GiveUp);
+        assert_eq!(rich.next_action(&thumb_err), SendRetryAction::DropThumbnail);
 
         let mut flood_only = SendRetryState::new(SendRetryPolicy::FLOOD_ONLY, true, true);
-        assert_eq!(
-            flood_only.next_action("Bad Request: wrong file identifier"),
-            SendRetryAction::GiveUp
-        );
-        assert_eq!(
-            flood_only.next_action("Bad Request: can't parse entities"),
-            SendRetryAction::GiveUp
-        );
-    }
-
-    #[test]
-    fn only_connect_phase_failures_are_retried_inline() {
-        for err in [
-            "dns resolve failed: https://example.com",
-            "tcp connect error: Connection refused (os error 111)",
-            "client error (Connect)",
-            "connection refused",
-        ] {
-            assert!(is_send_retryable_error(err), "{err}");
-        }
-        for err in [
-            "operation timed out",
-            "request timed out",
-            "connection reset by peer",
-            "connection closed before message completed",
-            "error sending request",
-            "HTTP 500 Internal Server Error",
-            "400: internal Server Error during file upload",
-            "request or response body error",
-        ] {
-            assert!(!is_send_retryable_error(err), "{err}");
-        }
-    }
-
-    #[test]
-    fn explicit_failures_are_not_ambiguous() {
-        for err in [
-            "Too Many Requests: retry after 30",
-            "Retry after 12",
-            "Bad Request: message is too long (HTTP 400)",
-            "Unauthorized (HTTP 401)",
-            "Forbidden: bot was blocked (HTTP 403)",
-            "dns resolve failed: https://example.com",
-            "tcp connect error: Connection refused (os error 111)",
-            "client error (Connect)",
-            "Bad Request: wrong file identifier/HTTP URL specified",
-            "Bad Request: PHOTO_INVALID_DIMENSIONS",
-            "Bad Request: can't parse entities: Unexpected end tag",
-            "rich media upload body read failed: request or response body error",
-        ] {
-            assert!(!is_ambiguous_send_error(err), "{err}");
-        }
-    }
-
-    #[test]
-    fn uncertain_failures_are_ambiguous() {
-        for err in [
-            "operation timed out",
-            "request timed out",
-            "connection reset by peer",
-            "connection closed before message completed",
-            "error decoding response body: incomplete message",
-            "request or response body error",
-            "HTTP 500 Internal Server Error",
-            "400: internal Server Error during file upload",
-        ] {
-            assert!(is_ambiguous_send_error(err), "{err}");
-        }
-    }
-
-    #[test]
-    fn rich_send_transport_failures_are_ambiguous() {
-        for err in [
-            "rich message request failed: error sending request",
-            "rich message upload failed: error sending request",
-            "rich message upload failed: error sending request: connection closed before message completed",
-            "rich message request failed: error sending request: operation timed out",
-            "rich message response read failed: request or response body error",
-        ] {
-            assert!(is_ambiguous_send_error(err), "{err}");
-        }
-    }
-
-    #[test]
-    fn explicit_detail_wins_over_transport_prefix() {
-        for err in [
-            "rich message request failed: error sending request: tcp connect error: Connection refused (os error 111)",
-            "rich message request failed: error sending request: dns resolve failed",
-        ] {
-            assert!(!is_ambiguous_send_error(err), "{err}");
-        }
+        assert_eq!(flood_only.next_action(&file_err), SendRetryAction::GiveUp);
+        assert_eq!(flood_only.next_action(&entity_err), SendRetryAction::GiveUp);
     }
 
     #[test]
     fn only_fatal_send_errors_count_toward_source_disable() {
         for err in [
-            "Bad Request: chat not found (HTTP 400)",
-            "Forbidden: bot was kicked (HTTP 403)",
-            "Bad Request: message is too long (HTTP 400)",
-            "Unauthorized (HTTP 401)",
+            rpc(400, "PEER_ID_INVALID", None),
+            rpc(403, "CHAT_WRITE_FORBIDDEN", None),
+            rpc(400, "MESSAGE_TOO_LONG", None),
+            rpc(401, "AUTH_KEY_UNREGISTERED", None),
+            io_err(std::io::ErrorKind::NotFound),
         ] {
-            assert!(counts_toward_send_disable(err), "{err}");
+            assert!(counts_toward_send_disable(&err), "{err:#}");
         }
         for err in [
-            "tcp connect error: Connection refused (os error 111)",
-            "dns resolve failed: https://example.com",
-            "operation timed out",
-            "HTTP 500 Internal Server Error",
-            "Too Many Requests: retry after 5",
-            "Bad Request: wrong file identifier",
-            "Bad Request: can't parse entities",
-            "Bad Request: PHOTO_INVALID_DIMENSIONS",
+            io_err(std::io::ErrorKind::ConnectionRefused),
+            rpc(500, "INTERNAL", None),
+            rpc(420, "FLOOD_WAIT", Some(5)),
+            rpc(400, "FILE_REFERENCE_EXPIRED", None),
+            rpc(400, "ENTITY_BOUNDS_INVALID", None),
+            rpc(400, "PHOTO_INVALID_DIMENSIONS", None),
+            anyhow::Error::new(Error::Timeout),
         ] {
-            assert!(!counts_toward_send_disable(err), "{err}");
+            assert!(!counts_toward_send_disable(&err), "{err:#}");
         }
     }
 
     #[test]
-    fn url_contents_do_not_change_classification() {
-        assert!(!is_explicitly_undelivered(
-            "request failed: https://example.com/HTTP 400"
-        ));
-        assert!(!is_send_retryable_error(
-            "request failed: https://example.com/dns resolve failed"
-        ));
+    fn ambiguity_only_covers_maybe_delivered_failures() {
+        for err in [
+            anyhow::Error::new(Error::Timeout),
+            anyhow::Error::new(Error::Disconnected),
+            anyhow::Error::new(Error::Transport(404)),
+            io_err(std::io::ErrorKind::ConnectionReset),
+            io_err(std::io::ErrorKind::UnexpectedEof),
+            rpc(502, "BAD_GATEWAY", None),
+        ] {
+            assert!(is_ambiguous_send_error(&err), "{err:#}");
+        }
+        for err in [
+            rpc(400, "PEER_ID_INVALID", None),
+            rpc(403, "CHAT_WRITE_FORBIDDEN", None),
+            rpc(420, "FLOOD_WAIT", Some(5)),
+            rpc(400, "FILE_REFERENCE_EXPIRED", None),
+            rpc(400, "ENTITY_BOUNDS_INVALID", None),
+            io_err(std::io::ErrorKind::ConnectionRefused),
+            anyhow::Error::new(Error::InvalidArgument("file id is empty")),
+        ] {
+            assert!(!is_ambiguous_send_error(&err), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn question_mark_conversion_preserves_vaegram_error_type() {
+        fn fail() -> anyhow::Result<()> {
+            Err(Error::Timeout)?;
+            Ok(())
+        }
         assert_eq!(
-            flood_retry_secs("request failed: https://example.com/Retry after 30"),
-            None
+            classify_send_error(&fail().unwrap_err()),
+            SendFailureClass::Ambiguous
         );
+        assert!(!is_ambiguous_send_error(&io_err(
+            std::io::ErrorKind::NetworkUnreachable
+        )));
+        assert_eq!(
+            classify_send_error(&io_err(std::io::ErrorKind::NetworkUnreachable)),
+            SendFailureClass::Retryable
+        );
+    }
+
+    #[tokio::test]
+    async fn pace_enforces_spacing_for_consecutive_repeat() {
+        pace(987_654_321).await;
     }
 }

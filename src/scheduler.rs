@@ -6,10 +6,10 @@ mod send_effects;
 use send_effects::{apply_send_success, SendSuccessCtx, SendSuccessExtras};
 
 use jiff::Timestamp;
-use teloxide::prelude::*;
 use tokio::sync::Semaphore;
 use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{debug, error, info, warn};
+use vaegram::Client;
 
 use crate::db;
 use crate::fetcher;
@@ -31,8 +31,8 @@ const SCHEDULER_INTERVAL_MINUTES: u64 = 5;
 pub async fn register_fetch_job(
     sched: &JobScheduler,
     state: AppState,
-    bot: Bot,
-    probe_bot: Bot,
+    bot: Client,
+    probe_bot: Client,
 ) -> anyhow::Result<()> {
     let interval = SCHEDULER_INTERVAL_MINUTES;
     let expr = format!("0 */{} * * * *", interval);
@@ -61,7 +61,7 @@ pub async fn register_fetch_job(
 pub async fn register_heal_job(
     sched: &JobScheduler,
     state: AppState,
-    probe_bot: Bot,
+    probe_bot: Client,
 ) -> anyhow::Result<()> {
     const AUTO_HEAL_FETCH_COOLDOWN_MINUTES: i64 = 180;
     const AUTO_HEAL_SEND_COOLDOWN_MINUTES: i64 = 15;
@@ -79,7 +79,7 @@ pub async fn register_heal_job(
                 .await
                 {
                     Ok(false) => false,
-                    Ok(true) => probe_bot.get_me().await.is_ok(),
+                    Ok(true) => crate::get_me_probe(&probe_bot).await.is_ok(),
                     Err(e) => {
                         warn!(error = %e, "auto-heal: due check failed, deferring");
                         return;
@@ -173,7 +173,7 @@ struct PlatRoundStats {
     active_counts_valid: bool,
 }
 
-async fn run_fetch_cycle(state: &AppState, bot: &Bot, probe_bot: &Bot) -> anyhow::Result<()> {
+async fn run_fetch_cycle(state: &AppState, bot: &Client, probe_bot: &Client) -> anyhow::Result<()> {
     if state
         .fetch_cycle_active
         .compare_exchange(
@@ -188,8 +188,8 @@ async fn run_fetch_cycle(state: &AppState, bot: &Bot, probe_bot: &Bot) -> anyhow
         return Ok(());
     }
     let _guard = crate::state::ActiveFlagGuard(state.fetch_cycle_active.clone());
-    if let Err(e) = probe_bot.get_me().await {
-        warn!(error = %e, "bot api unreachable, skipping fetch cycle");
+    if let Err(e) = crate::get_me_probe(probe_bot).await {
+        warn!(error = %e, "telegram unreachable, skipping fetch cycle");
         return Ok(());
     }
     let allowed_owner_ids = state.config.allowed_owner_ids();
@@ -418,7 +418,7 @@ async fn entry_already_handled(
 
 struct SendFailureCtx<'a> {
     state: &'a AppState,
-    bot: &'a Bot,
+    bot: &'a Client,
     sub: &'a db::SubRow,
     cfg: &'a db::EffectiveConfig,
     lang: Lang,
@@ -476,7 +476,7 @@ async fn handle_send_failure(ctx: &SendFailureCtx<'_>) -> anyhow::Result<policy:
         }
     }
     let err_str = format!("{:#}", e);
-    let failures = if sendpolicy::counts_toward_send_disable(&err_str) {
+    let failures = if sendpolicy::counts_toward_send_disable(e) {
         bump_send_failure(state, cfg).await
     } else {
         0
@@ -627,7 +627,7 @@ enum MediaGateAction {
 
 struct MediaGateCtx<'a> {
     state: &'a AppState,
-    bot: &'a Bot,
+    bot: &'a Client,
     cfg: &'a db::EffectiveConfig,
     lang: Lang,
     owner_id: Option<i64>,
@@ -782,7 +782,7 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
 
 async fn handle_fetch_failure(
     state: &AppState,
-    bot: &Bot,
+    bot: &Client,
     sub: &db::SubRow,
     lang: Lang,
     e: &anyhow::Error,
@@ -876,7 +876,7 @@ struct EntryPrep {
 #[allow(clippy::too_many_arguments)]
 async fn prepare_entry_for_send(
     state: &AppState,
-    bot: &Bot,
+    bot: &Client,
     cfg: &db::EffectiveConfig,
     lang: Lang,
     owner_id: Option<i64>,
@@ -968,7 +968,7 @@ async fn prepare_entry_for_send(
 
 struct SendAndHandleCtx<'a> {
     state: &'a AppState,
-    bot: &'a Bot,
+    bot: &'a Client,
     sub: &'a db::SubRow,
     cfg: &'a db::EffectiveConfig,
     lang: Lang,
@@ -985,7 +985,6 @@ struct SendAndHandleCtx<'a> {
     notify_oversized: bool,
     oversized: &'a [crate::media::OversizedVideo],
     dl_retry_note: &'a str,
-    transport: &'a crate::media::MediaTransport,
 }
 
 async fn send_and_handle(ctx: &SendAndHandleCtx<'_>) -> anyhow::Result<policy::FlowAction> {
@@ -1007,7 +1006,6 @@ async fn send_and_handle(ctx: &SendAndHandleCtx<'_>) -> anyhow::Result<policy::F
     let notify_oversized = ctx.notify_oversized;
     let oversized = ctx.oversized;
     let dl_retry_note = ctx.dl_retry_note;
-    let transport = ctx.transport;
 
     let author = fetcher::entry_author(entry);
     let result: anyhow::Result<push::SendOutcome> = if prepared.items.is_empty() {
@@ -1035,7 +1033,6 @@ async fn send_and_handle(ctx: &SendAndHandleCtx<'_>) -> anyhow::Result<policy::F
                 media: &prepared.items,
                 meta,
             },
-            transport,
         )
         .await
     };
@@ -1225,7 +1222,7 @@ async fn fetch_feed_with_retry(
 
 async fn process_feed(
     state: &AppState,
-    bot: &Bot,
+    bot: &Client,
     sub: db::SubRow,
     cfg: db::EffectiveConfig,
     stats: &PlatRoundStats,
@@ -1446,7 +1443,6 @@ async fn process_feed(
                     notify_oversized,
                     oversized: &oversized,
                     dl_retry_note: &dl_retry_note,
-                    transport: &transport,
                 })
                 .await?;
                 match action {
@@ -1534,7 +1530,7 @@ fn marks_cookie_expired(error: &anyhow::Error, err_msg: &str) -> bool {
     auth_expired || (!source_forbidden && err_msg.to_lowercase().contains("cookie"))
 }
 
-async fn maybe_notify_platform_down(bot: &Bot, state: &AppState, platform: &str, err_msg: &str) {
+async fn maybe_notify_platform_down(bot: &Client, state: &AppState, platform: &str, err_msg: &str) {
     let health_key = db::setting_key::platform_health(platform);
     let flipped = match db::flip_setting_once(&state.db, &health_key, "down").await {
         Ok(f) => f,
@@ -1569,7 +1565,7 @@ async fn maybe_notify_platform_down(bot: &Bot, state: &AppState, platform: &str,
     }
 }
 
-async fn maybe_notify_platform_recovered(bot: &Bot, state: &AppState, platform: &str) {
+async fn maybe_notify_platform_recovered(bot: &Client, state: &AppState, platform: &str) {
     let health_key = db::setting_key::platform_health(platform);
     let was_down = matches!(
         db::get_setting(&state.db, &health_key).await,
@@ -1620,8 +1616,8 @@ async fn maybe_notify_platform_recovered(bot: &Bot, state: &AppState, platform: 
 pub async fn register_outbox_retry_job(
     sched: &JobScheduler,
     state: AppState,
-    bot: Bot,
-    probe_bot: Bot,
+    bot: Client,
+    probe_bot: Client,
 ) -> anyhow::Result<()> {
     sched
         .add(Job::new_async(
@@ -1658,19 +1654,14 @@ const OUTBOX_UNATTEMPTED_MAX_SECS: i64 = 7 * 24 * 3600;
 const OUTBOX_BATCH_LIMIT: i64 = 25;
 
 fn migrated_chat_id_from_error(e: &anyhow::Error) -> Option<String> {
-    if let Some(teloxide::RequestError::MigrateToChatId(id)) =
-        e.downcast_ref::<teloxide::RequestError>()
-    {
-        return Some(id.0.to_string());
+    let Some(vaegram::Error::Rpc(rpc)) = e.downcast_ref::<vaegram::Error>() else {
+        return None;
+    };
+    if rpc.name != "CHAT_MIGRATE" {
+        return None;
     }
-    let text = format!("{:#}", e);
-    let marker = "supergroup with ID #";
-    let start = text.find(marker)? + marker.len();
-    let id: String = text[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    (!id.is_empty()).then_some(id)
+    let channel_id = rpc.value?;
+    Some(vaegram::utils::get_channel_id(i64::from(channel_id)).to_string())
 }
 
 async fn bump_send_failure(state: &AppState, cfg: &db::EffectiveConfig) -> i64 {
@@ -1748,7 +1739,7 @@ fn outbox_abandon_due(
     now - anchor >= OUTBOX_ABANDON_SECS
 }
 
-async fn abandon_outbox_row(bot: &Bot, state: &AppState, row: &db::OutboxRow, reason_key: &str) {
+async fn abandon_outbox_row(bot: &Client, state: &AppState, row: &db::OutboxRow, reason_key: &str) {
     let lang = match db::get_chat_owner(&state.db, &row.chat_id).await {
         Ok(Some(owner)) => owner_lang(state, owner).await,
         _ => Lang::En,
@@ -1777,7 +1768,7 @@ async fn abandon_outbox_row(bot: &Bot, state: &AppState, row: &db::OutboxRow, re
 }
 
 async fn maybe_notify_outbox_media_lost(
-    bot: &Bot,
+    bot: &Client,
     state: &AppState,
     row: &db::OutboxRow,
     original: usize,
@@ -1820,7 +1811,11 @@ async fn maybe_notify_outbox_media_lost(
     }
 }
 
-async fn run_outbox_retry(state: &AppState, bot: &Bot, probe_bot: &Bot) -> anyhow::Result<()> {
+async fn run_outbox_retry(
+    state: &AppState,
+    bot: &Client,
+    probe_bot: &Client,
+) -> anyhow::Result<()> {
     if state
         .outbox_retry_active
         .compare_exchange(
@@ -1834,8 +1829,8 @@ async fn run_outbox_retry(state: &AppState, bot: &Bot, probe_bot: &Bot) -> anyho
         return Ok(());
     }
     let _guard = crate::state::ActiveFlagGuard(state.outbox_retry_active.clone());
-    if let Err(e) = probe_bot.get_me().await {
-        warn!(error = %e, "bot api unreachable, skipping outbox retry");
+    if let Err(e) = crate::get_me_probe(probe_bot).await {
+        warn!(error = %e, "telegram unreachable, skipping outbox retry");
         return Ok(());
     }
 
@@ -1874,8 +1869,6 @@ async fn run_outbox_retry(state: &AppState, bot: &Bot, probe_bot: &Bot) -> anyho
     let mut abandoned = 0usize;
     let mut dropped = 0usize;
     let mut skipped = 0usize;
-
-    let transport = crate::media::MediaTransport::new(&state.config);
 
     for id in due_ids {
         let row = match db::outbox_get(&state.db, id).await {
@@ -2055,7 +2048,6 @@ async fn run_outbox_retry(state: &AppState, bot: &Bot, probe_bot: &Bot) -> anyho
                     media: &media_items,
                     meta: meta_ref,
                 },
-                &transport,
             )
             .await
         };

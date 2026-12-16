@@ -80,7 +80,7 @@ async fn toggle_chat_flag(ctx: &CallbackCtx<'_>, cid: &str, flag: ChatFlag) -> R
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(chat = %cid, error = %e, column = flag.column(), "chat flag toggle aborted: config read failed");
-            bot.answer_callback_query(ctx.qid.clone())
+            bot.answer_callback_query(ctx.qid)
                 .text(i18n::t(lang, "op_failed_retry"))
                 .await
                 .ok();
@@ -102,7 +102,7 @@ async fn toggle_chat_flag(ctx: &CallbackCtx<'_>, cid: &str, flag: ChatFlag) -> R
             .await?;
         }
         Err(e) => {
-            bot.answer_callback_query(ctx.qid.clone())
+            bot.answer_callback_query(ctx.qid)
                 .text(toast_text(
                     i18n::t(lang, "set_failed").replace("{:#}", &format!("{:#}", e)),
                 ))
@@ -117,10 +117,10 @@ async fn toggle_feed_flag(ctx: &CallbackCtx<'_>, id: i64, flag: FeedFlag) -> Res
     let bot = ctx.bot;
     let state = ctx.state;
     let lang = ctx.lang;
-    let qid = ctx.qid.clone();
+    let qid = ctx.qid;
     let ch_page = ctx.args.ch_page;
     let chlist_page = ctx.args.chlist_page;
-    let Some(sub) = fetch_sub_or_toast(state, bot, qid.clone(), id, lang).await else {
+    let Some(sub) = fetch_sub_or_toast(state, bot, qid, id, lang).await else {
         return Ok(());
     };
     // A transient DB read error must abort a toggle; toggling from the default persists a wrong override.
@@ -131,7 +131,7 @@ async fn toggle_feed_flag(ctx: &CallbackCtx<'_>, id: i64, flag: FeedFlag) -> Res
         (Ok(cfg), Ok(chat_cfg)) => (cfg, chat_cfg),
         (Err(e), _) | (_, Err(e)) => {
             tracing::warn!(sub_id = id, error = %e, column = flag.column(), "feed flag toggle aborted: config read failed");
-            bot.answer_callback_query(qid.clone())
+            bot.answer_callback_query(qid)
                 .text(i18n::t(lang, "op_failed_retry"))
                 .await
                 .ok();
@@ -171,7 +171,7 @@ async fn toggle_feed_flag(ctx: &CallbackCtx<'_>, id: i64, flag: FeedFlag) -> Res
             .await?;
         }
         Err(e) => {
-            bot.answer_callback_query(qid.clone())
+            bot.answer_callback_query(qid)
                 .text(toast_text(
                     i18n::t(lang, "set_failed").replace("{:#}", &format!("{:#}", e)),
                 ))
@@ -187,7 +187,7 @@ pub(super) async fn config(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
     let q = ctx.q;
     let state = ctx.state;
     let lang = ctx.lang;
-    let qid = ctx.qid.clone();
+    let qid = ctx.qid;
     let args = ctx.args;
 
     match ctx.op {
@@ -272,7 +272,7 @@ pub(super) async fn config(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                 match db::resume_all_subscriptions(&state.db, cid).await {
                     Ok(n) => {
                         info!(chat_id = %cid, count = n, "resume-all: subscriptions re-enabled");
-                        bot.answer_callback_query(qid.clone())
+                        bot.answer_callback_query(qid)
                             .text(i18n::t(lang, "resumeall_ok").replacen("{}", &n.to_string(), 1))
                             .await
                             .ok();
@@ -288,7 +288,7 @@ pub(super) async fn config(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                         .await?;
                     }
                     Err(e) => {
-                        bot.answer_callback_query(qid.clone())
+                        bot.answer_callback_query(qid)
                             .text(toast_text(
                                 i18n::t(lang, "op_failed").replace("{:#}", &format!("{:#}", e)),
                             ))
@@ -316,7 +316,7 @@ pub(super) async fn config(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                         .map(|n| (1..=crate::db::MAX_INTERVAL_MINUTES).contains(&n))
                         .unwrap_or(false);
                     if !ok {
-                        bot.answer_callback_query(qid.clone())
+                        bot.answer_callback_query(qid)
                             .text(i18n::t(lang, "invalid_interval"))
                             .await
                             .ok();
@@ -338,7 +338,7 @@ pub(super) async fn config(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                         .await?;
                     }
                     Err(e) => {
-                        bot.answer_callback_query(qid.clone())
+                        bot.answer_callback_query(qid)
                             .text(toast_text(
                                 i18n::t(lang, "set_failed").replace("{:#}", &format!("{:#}", e)),
                             ))
@@ -380,7 +380,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
     let q = ctx.q;
     let state = ctx.state;
     let lang = ctx.lang;
-    let qid = ctx.qid.clone();
+    let qid = ctx.qid;
     let args = ctx.args;
     let guard_chat_id = ctx.guard_chat_id;
 
@@ -407,7 +407,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                 let chlist_page = args.chlist_page;
                 let active = ctx.op == CallbackOp::SourceResume;
                 let Some(expected_chat) = guard_chat_id else {
-                    bot.answer_callback_query(qid.clone())
+                    bot.answer_callback_query(qid)
                         .text(i18n::t(lang, "sub_not_found"))
                         .await
                         .ok();
@@ -428,13 +428,13 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                         .await?;
                     }
                     Ok(false) => {
-                        bot.answer_callback_query(qid.clone())
+                        bot.answer_callback_query(qid)
                             .text(i18n::t(lang, "sub_not_found"))
                             .await
                             .ok();
                     }
                     Err(e) => {
-                        bot.answer_callback_query(qid.clone())
+                        bot.answer_callback_query(qid)
                             .text(toast_text(
                                 i18n::t(lang, "op_failed").replace("{:#}", &format!("{:#}", e)),
                             ))
@@ -448,12 +448,13 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
             if let Some(id) = args.sub_id() {
                 let ch_page = args.ch_page;
                 let chlist_page = args.chlist_page;
-                if let Some(sub) = fetch_sub_or_toast(state, bot, qid.clone(), id, lang).await {
-                    let chat = q.message.as_ref().map(|m| m.chat().id);
-                    let panel_msg_id = q.message.as_ref().map(|m| m.id().0).unwrap_or(0);
+                if let Some(sub) = fetch_sub_or_toast(state, bot, qid, id, lang).await {
+                    let origin = crate::ui::callback_message_location(q);
+                    let chat = origin.map(|(chat, _)| chat.id);
+                    let panel_msg_id = origin.map(|(_, mid)| mid).unwrap_or(0);
                     if let Some(chat) = chat {
-                        let user_id = q.from.id.0 as i64;
-                        bot.answer_callback_query(qid.clone()).await.ok();
+                        let user_id = q.from_user.id;
+                        bot.answer_callback_query(qid).await.ok();
                         let prompt_text = i18n::t(lang, "rename_prompt").replacen(
                             "{}",
                             sub.feed_title.as_deref().unwrap_or(&sub.feed_url),
@@ -559,13 +560,13 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
             if let Some(id) = args.sub_id() {
                 let ch_page = args.ch_page;
                 let chlist_page = args.chlist_page;
-                if let Some(sub) = fetch_sub_or_toast(state, bot, qid.clone(), id, lang).await {
+                if let Some(sub) = fetch_sub_or_toast(state, bot, qid, id, lang).await {
                     let fc = match db::get_feed_filter(&state.db, &sub.chat_id, &sub.feed_url).await
                     {
                         Ok(fc) => fc,
                         Err(e) => {
                             tracing::warn!(sub_id = id, error = %e, "srcftoggle: filter read failed, toggle aborted");
-                            bot.answer_callback_query(qid.clone())
+                            bot.answer_callback_query(qid)
                                 .text(i18n::t(lang, "op_failed_retry"))
                                 .await
                                 .ok();
@@ -593,7 +594,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                             .await?;
                         }
                         Err(e) => {
-                            bot.answer_callback_query(qid.clone())
+                            bot.answer_callback_query(qid)
                                 .text(toast_text(
                                     i18n::t(lang, "set_failed")
                                         .replace("{:#}", &format!("{:#}", e)),
@@ -609,13 +610,13 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
             if let Some(id) = args.sub_id() {
                 let ch_page = args.ch_page;
                 let chlist_page = args.chlist_page;
-                if let Some(sub) = fetch_sub_or_toast(state, bot, qid.clone(), id, lang).await {
+                if let Some(sub) = fetch_sub_or_toast(state, bot, qid, id, lang).await {
                     let fc = match db::get_feed_filter(&state.db, &sub.chat_id, &sub.feed_url).await
                     {
                         Ok(fc) => fc,
                         Err(e) => {
                             tracing::warn!(sub_id = id, error = %e, "srcfmode: filter read failed, toggle aborted");
-                            bot.answer_callback_query(qid.clone())
+                            bot.answer_callback_query(qid)
                                 .text(i18n::t(lang, "op_failed_retry"))
                                 .await
                                 .ok();
@@ -643,7 +644,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                             .await?;
                         }
                         Err(e) => {
-                            bot.answer_callback_query(qid.clone())
+                            bot.answer_callback_query(qid)
                                 .text(toast_text(
                                     i18n::t(lang, "set_failed")
                                         .replace("{:#}", &format!("{:#}", e)),
@@ -659,25 +660,26 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
             if let Some(id) = args.sub_id() {
                 let ch_page = args.ch_page;
                 let chlist_page = args.chlist_page;
-                if let Some(sub) = fetch_sub_or_toast(state, bot, qid.clone(), id, lang).await {
-                    let chat = q.message.as_ref().map(|m| m.chat().id);
-                    let panel_msg_id = q.message.as_ref().map(|m| m.id().0).unwrap_or(0);
+                if let Some(sub) = fetch_sub_or_toast(state, bot, qid, id, lang).await {
+                    let origin = crate::ui::callback_message_location(q);
+                    let chat = origin.map(|(chat, _)| chat.id);
+                    let panel_msg_id = origin.map(|(_, mid)| mid).unwrap_or(0);
                     if let Some(chat) = chat {
-                        let user_id = q.from.id.0 as i64;
+                        let user_id = q.from_user.id;
                         let fc = match db::get_feed_filter(&state.db, &sub.chat_id, &sub.feed_url)
                             .await
                         {
                             Ok(fc) => fc,
                             Err(e) => {
                                 tracing::warn!(sub_id = id, error = %e, "feed filter read failed, aborting keyword flow");
-                                bot.answer_callback_query(qid.clone())
+                                bot.answer_callback_query(qid)
                                     .text(i18n::t(lang, "op_failed_retry"))
                                     .await
                                     .ok();
                                 return Ok(());
                             }
                         };
-                        bot.answer_callback_query(qid.clone()).await.ok();
+                        bot.answer_callback_query(qid).await.ok();
                         let current = if fc.keywords.is_empty() {
                             i18n::t(lang, "none").to_string()
                         } else {
@@ -718,14 +720,14 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                         .map(|n| (1..=crate::db::MAX_INTERVAL_MINUTES).contains(&n))
                         .unwrap_or(false);
                     if !ok {
-                        bot.answer_callback_query(qid.clone())
+                        bot.answer_callback_query(qid)
                             .text(i18n::t(lang, "invalid_interval"))
                             .await
                             .ok();
                         return Ok(());
                     }
                 }
-                if let Some(sub) = fetch_sub_or_toast(state, bot, qid.clone(), id, lang).await {
+                if let Some(sub) = fetch_sub_or_toast(state, bot, qid, id, lang).await {
                     let field = match ctx.op {
                         CallbackOp::SourceIntervalValue => "interval_minutes",
                         CallbackOp::SourceModeValue => "content_mode",
@@ -735,7 +737,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                         Ok(c) => c,
                         Err(e) => {
                             tracing::warn!(sub_id = id, error = %e, "srcf*: config read failed, update aborted");
-                            bot.answer_callback_query(qid.clone())
+                            bot.answer_callback_query(qid)
                                 .text(i18n::t(lang, "op_failed_retry"))
                                 .await
                                 .ok();
@@ -775,7 +777,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                             .await?;
                         }
                         Err(e) => {
-                            bot.answer_callback_query(qid.clone())
+                            bot.answer_callback_query(qid)
                                 .text(toast_text(
                                     i18n::t(lang, "set_failed")
                                         .replace("{:#}", &format!("{:#}", e)),

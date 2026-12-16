@@ -30,12 +30,11 @@ mod state;
 mod timeutil;
 mod ui;
 
-use teloxide::dispatching::UpdateFilterExt;
-use teloxide::prelude::*;
-use teloxide::types::{CallbackQuery, ChatMemberUpdated, Message, Update};
-use teloxide::utils::command::BotCommands;
+use crate::errors::ResponseResult;
 use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{debug, error, info, warn};
+use vaegram::types::{BotCommand, BotCommandScope, CallbackQuery, ChatMemberUpdated, Message};
+use vaegram::Client;
 
 use commands::Command;
 use config::Config;
@@ -63,18 +62,8 @@ async fn main() -> anyhow::Result<()> {
             "RSS proxy enabled: SSRF veto allows a local DNS lookup failure to proceed via the proxy; platform APIs skip local DNS checks behind the proxy. Scope the proxy ACL accordingly."
         );
     }
-    let bot_proxy = if cfg.bot_api_url.is_some() {
-        if cfg.bot_proxy.is_some() {
-            tracing::warn!(
-                "BOT_PROXY ignored because BOT_API_URL is set; the custom Bot API endpoint is contacted directly"
-            );
-        }
-        None
-    } else {
-        cfg.bot_proxy.clone()
-    };
-    if bot_proxy.is_some() {
-        info!("Bot API proxy enabled (BOT_PROXY); RSS traffic keeps using RSS_PROXY/RSS_NO_PROXY");
+    if cfg.bot_proxy.is_some() {
+        info!("Telegram proxy enabled (BOT_PROXY); RSS traffic keeps using RSS_PROXY/RSS_NO_PROXY");
     }
     if !cfg.rss_trusted_private_hosts.is_empty() {
         tracing::warn!(
@@ -96,19 +85,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let http_client = build_bot_client(bot_proxy.as_deref(), std::time::Duration::from_secs(600))?;
-    let mut bot = Bot::with_client(&cfg.token, http_client);
-    if let Some(api_url) = &cfg.bot_api_url {
-        let url = reqwest::Url::parse(api_url)?;
-        bot = bot.set_api_url(url);
-        info!(api_url = %api_url, "using custom Bot API endpoint");
+    if let Some(parent) = cfg.session_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
-
-    let probe_client = build_bot_client(bot_proxy.as_deref(), std::time::Duration::from_secs(15))?;
-    let mut probe_bot = Bot::with_client(&cfg.token, probe_client);
-    if let Some(api_url) = &cfg.bot_api_url {
-        probe_bot = probe_bot.set_api_url(reqwest::Url::parse(api_url)?);
-    }
+    let client = connect_bot(&cfg).await?;
+    let bot = client.clone();
+    let probe_bot = client.clone();
     let bot_username = wait_for_bot_api(&probe_bot).await?;
 
     let state = AppState::new(cfg.clone(), db_pool.clone(), bot_username)?;
@@ -119,44 +103,40 @@ async fn main() -> anyhow::Result<()> {
     cleanup::run_startup_cleanup(&cfg, &db_pool).await;
     state.media_budget.invalidate();
 
-    let all_cmds: Vec<teloxide::types::BotCommand> = Command::bot_commands()
+    let all_cmds: Vec<BotCommand> = Command::bot_commands()
         .into_iter()
         .filter(|c| !is_hidden_from_menu(&c.command))
         .collect();
-    let user_cmds: Vec<teloxide::types::BotCommand> = all_cmds
+    let user_cmds: Vec<BotCommand> = all_cmds
         .iter()
         .filter(|c| !is_admin_only_command(&c.command))
         .cloned()
         .collect();
-    let admin_scope = teloxide::types::BotCommandScope::Chat {
-        chat_id: teloxide::types::Recipient::Id(teloxide::types::ChatId(cfg.admin_user_id)),
-    };
-    let private_scope = teloxide::types::BotCommandScope::AllPrivateChats;
-    for (scope_desc, cmds, scope) in [
-        ("private", &user_cmds, private_scope),
-        ("admin", &all_cmds, admin_scope),
-    ] {
-        for (lang, list) in menu_variants(cmds) {
-            let mut req = bot.set_my_commands(list).scope(scope.clone());
-            if let Some(l) = &lang {
-                req = req.language_code(l.clone());
-            }
-            if let Err(e) = req.await {
-                error!(
-                    menu = scope_desc,
-                    lang = %lang.unwrap_or_else(|| "en".into()),
-                    error = %e,
-                    "failed to set bot command menu"
-                );
-            }
+    let private_scope = BotCommandScope::AllPrivateChats;
+    for (lang, list) in menu_variants(&user_cmds) {
+        let mut req = bot.set_bot_commands(list).scope(private_scope.clone());
+        if let Some(l) = &lang {
+            req = req.language_code(l.clone());
+        }
+        if let Err(e) = req.await {
+            error!(
+                menu = "private",
+                lang = %lang.unwrap_or_else(|| "en".into()),
+                error = %e,
+                "failed to set bot command menu"
+            );
         }
     }
+    // Admin-scope menus resolve the admin peer; retry once the admin is first seen if startup resolution fails.
+    let admin_menu_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        apply_admin_scope_menu(&bot, cfg.admin_user_id, &all_cmds).await,
+    ));
     for (scope_desc, scope) in [
-        ("groups", teloxide::types::BotCommandScope::AllGroupChats),
-        ("default", teloxide::types::BotCommandScope::Default),
+        ("groups", BotCommandScope::AllGroupChats),
+        ("default", BotCommandScope::Default),
     ] {
         for lang in menu_language_codes().map(Some).chain([None]) {
-            let mut req = bot.delete_my_commands().scope(scope.clone());
+            let mut req = bot.delete_bot_commands().scope(scope.clone());
             if let Some(code) = lang {
                 req = req.language_code(code);
             }
@@ -181,35 +161,69 @@ async fn main() -> anyhow::Result<()> {
     sched.start().await?;
     info!("scheduler started");
 
-    let handler = dptree::entry()
-        .branch(Update::filter_message().branch(dptree::endpoint(handle_message)))
-        .branch(Update::filter_callback_query().branch(dptree::endpoint(handle_callback_query)))
-        .branch(
-            Update::filter_my_chat_member().branch(dptree::endpoint(handle_my_chat_member_update)),
+    let msg_bot = bot.clone();
+    let msg_state = state.clone();
+    let msg_admin_cmds = all_cmds.clone();
+    let msg_admin_id = cfg.admin_user_id;
+    let msg_admin_menu_ready = admin_menu_ready.clone();
+    client.on_message(vaegram::filters::all(), move |msg| {
+        let bot = msg_bot.clone();
+        let state = msg_state.clone();
+        let admin_cmds = msg_admin_cmds.clone();
+        let admin_menu_ready = msg_admin_menu_ready.clone();
+        async move {
+            let from_admin = msg.from_user.as_ref().is_some_and(|u| u.id == msg_admin_id);
+            let result = handle_message(bot.clone(), msg, state).await;
+            if from_admin
+                && !admin_menu_ready.load(std::sync::atomic::Ordering::Acquire)
+                && apply_admin_scope_menu(&bot, msg_admin_id, &admin_cmds).await
+            {
+                admin_menu_ready.store(true, std::sync::atomic::Ordering::Release);
+            }
+            result
+        }
+    });
+
+    let cb_bot = bot.clone();
+    let cb_state = state.clone();
+    client.on_callback_query(vaegram::filters::all(), move |query| {
+        let bot = cb_bot.clone();
+        let state = cb_state.clone();
+        async move { handle_callback_query(bot, query, state).await }
+    });
+
+    let mcm_state = state.clone();
+    client.on_my_chat_member(vaegram::filters::all(), move |update| {
+        let state = mcm_state.clone();
+        async move { handle_my_chat_member_update(update, state).await }
+    });
+
+    client.on_error(|err| async move {
+        error!(
+            kind = ?err.kind,
+            chat_id = ?err.chat_id,
+            message_id = ?err.message_id,
+            user_id = ?err.user_id,
+            error = %err.error,
+            "telegram handler failed"
         );
+    });
 
-    let mut dispatcher = Dispatcher::builder(bot, handler)
-        .dependencies(dptree::deps![state])
-        .build();
-
-    let shutdown_token = dispatcher.shutdown_token();
-    let dispatch = dispatcher.dispatch();
-    tokio::pin!(dispatch);
+    let run = client.run();
+    tokio::pin!(run);
+    let mut run_failure: Option<vaegram::Error> = None;
     tokio::select! {
-        _ = &mut dispatch => {}
+        result = &mut run => {
+            if let Err(e) = result {
+                error!(error = %e, "dispatcher stopped unexpectedly");
+                run_failure = Some(e);
+            }
+        }
         signal = wait_for_shutdown_signal() => {
             info!(signal, "shutdown signal received, stopping dispatcher");
-            loop {
-                match shutdown_token.shutdown() {
-                    Ok(done) => {
-                        tokio::join!(done, &mut dispatch);
-                        break;
-                    }
-                    Err(_) => tokio::select! {
-                        _ = &mut dispatch => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
-                    },
-                }
+            client.stop();
+            if let Err(e) = (&mut run).await {
+                debug!(error = %e, "dispatcher ended after stop");
             }
         }
     }
@@ -218,33 +232,95 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = sched.shutdown().await {
         tracing::warn!(error = %e, "scheduler shutdown returned an error");
     }
+    client.close().await;
 
+    if let Some(e) = run_failure {
+        anyhow::bail!("telegram dispatcher stopped: {}", e);
+    }
     Ok(())
 }
 
-fn build_bot_client(
-    proxy: Option<&str>,
-    timeout: std::time::Duration,
-) -> anyhow::Result<reqwest_bot::Client> {
-    let builder = reqwest_bot::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(
-            config::HTTP_CONNECT_TIMEOUT_SECS,
-        ))
-        .timeout(timeout)
-        .pool_max_idle_per_host(2)
-        .pool_idle_timeout(std::time::Duration::from_secs(30));
-    let builder = match proxy {
-        Some(p) => {
-            let proxy = reqwest_bot::Proxy::all(p).map_err(|e| {
-                anyhow::anyhow!(
-                    "invalid BOT_PROXY (expected http://, socks5:// or socks5h://): {e}"
-                )
-            })?;
-            builder.proxy(proxy)
+fn parse_bot_proxy(raw: Option<&str>) -> anyhow::Result<Option<vaegram::connection::Proxy>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let proxy: vaegram::connection::Proxy = raw.trim().parse().map_err(|e| {
+        anyhow::anyhow!(
+            "invalid BOT_PROXY (expected http://, socks5://, socks5h://, or an MTProxy link): {e}"
+        )
+    })?;
+    Ok(Some(proxy))
+}
+
+fn client_builder(cfg: &Config) -> anyhow::Result<vaegram::ClientBuilder> {
+    let session = &cfg.session_path;
+    let workdir = session
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = session
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("TG_SESSION_PATH must name a session file"))?;
+    let mut builder = vaegram::Client::builder(name, cfg.tg_api_id, cfg.tg_api_hash.clone())
+        .bot_token(cfg.token.clone())
+        .workdir(workdir)
+        .request_timeout(std::time::Duration::from_secs(600))
+        .flood_sleep_threshold(std::time::Duration::ZERO)
+        .max_flood_sleeps(0)
+        .ordered(true);
+    if let Some(proxy) = parse_bot_proxy(cfg.bot_proxy.as_deref())? {
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder)
+}
+
+async fn get_me_probe(bot: &Client) -> vaegram::Result<vaegram::types::User> {
+    match tokio::time::timeout(std::time::Duration::from_secs(15), bot.get_me()).await {
+        Ok(result) => result,
+        Err(_) => Err(vaegram::Error::Timeout),
+    }
+}
+
+async fn connect_bot(cfg: &Config) -> anyhow::Result<Client> {
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
+        match client_builder(cfg)?.start().await {
+            Ok(client) => return Ok(client),
+            Err(e) if is_fatal_bot_auth_error(&e) => {
+                anyhow::bail!("Telegram rejected the bot credentials: {}", e);
+            }
+            Err(e) => {
+                let delay = startup_retry_delay(attempt);
+                if attempt <= 3 || attempt.is_multiple_of(10) {
+                    warn!(
+                        attempt = attempt,
+                        delay_secs = delay.as_secs(),
+                        error = %e,
+                        "telegram connect failed, retrying"
+                    );
+                } else {
+                    debug!(attempt = attempt, error = %e, "telegram connect failed, retrying");
+                }
+                tokio::time::sleep(delay).await;
+            }
         }
-        None => builder.no_proxy(),
-    };
-    Ok(builder.build()?)
+    }
+}
+
+fn is_fatal_bot_auth_error(e: &vaegram::Error) -> bool {
+    match e {
+        vaegram::Error::InvalidSession(_) => true,
+        vaegram::Error::InvalidArgument(what) => what.contains("token") || what.contains("api_id"),
+        vaegram::Error::Rpc(rpc) => {
+            rpc.code == 401
+                || (rpc.code == 400
+                    && (rpc.name.contains("API_ID")
+                        || rpc.name.contains("TOKEN")
+                        || rpc.name.contains("API_HASH")))
+        }
+        _ => false,
+    }
 }
 
 async fn wait_for_shutdown_signal() -> &'static str {
@@ -270,10 +346,11 @@ async fn wait_for_shutdown_signal() -> &'static str {
     }
 }
 
-async fn handle_message(bot: Bot, msg: Message, state: AppState) -> ResponseResult<()> {
-    if let Some(new_chat_id) = msg.migrate_to_chat_id() {
-        let old_id = msg.chat.id.0.to_string();
-        let new_id = new_chat_id.0.to_string();
+async fn handle_message(bot: Client, msg: Message, state: AppState) -> ResponseResult<()> {
+    if let Some(vaegram::types::ServiceAction::MigrateToChatId(new_chat_id)) = msg.service.as_ref()
+    {
+        let old_id = msg.chat.id.to_string();
+        let new_id = new_chat_id.to_string();
         match db::migrate_chat_id(&state.db, &old_id, &new_id).await {
             Ok(()) => {
                 info!(old_chat_id = %old_id, new_chat_id = %new_id, "chat id migrated after group upgrade")
@@ -285,14 +362,14 @@ async fn handle_message(bot: Bot, msg: Message, state: AppState) -> ResponseResu
         return Ok(());
     }
 
-    let text = msg.text().unwrap_or_default();
+    let text = msg.text();
 
-    let chat_id = msg.chat.id.0;
-    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
+    let chat_id = msg.chat.id;
+    let user_id = msg.from_user.as_ref().map(|u| u.id).unwrap_or(0);
     let is_command = text.starts_with('/');
     let is_channel_forward = matches!(
-        msg.forward_origin(),
-        Some(teloxide::types::MessageOrigin::Channel { .. })
+        msg.forward_origin.as_deref(),
+        Some(vaegram::types::MessageOrigin::Channel { .. })
     );
     let pending = {
         let mut pending_ops = state.pending_ops.lock().await;
@@ -300,7 +377,7 @@ async fn handle_message(bot: Bot, msg: Message, state: AppState) -> ResponseResu
         let keep_for_media = pending_ops.get(&key).is_some_and(|op| {
             state.config.is_allowed(user_id)
                 && !op.is_expired()
-                && msg.text().is_none()
+                && (msg.media.is_some() || msg.service.is_some())
                 && !is_command
                 && !is_channel_forward
         });
@@ -350,10 +427,10 @@ async fn handle_message(bot: Bot, msg: Message, state: AppState) -> ResponseResu
         Ok(cmd) => commands::handle_command(bot, msg, cmd, state).await,
         Err(_) => {
             if state.config.is_allowed(user_id)
-                && msg.chat.is_private()
+                && crate::ui::is_private_chat(&msg.chat)
                 && matches!(
-                    msg.forward_origin(),
-                    Some(teloxide::types::MessageOrigin::Channel { .. })
+                    msg.forward_origin.as_deref(),
+                    Some(vaegram::types::MessageOrigin::Channel { .. })
                 )
             {
                 let lang = commands::user_lang(&state, user_id, Some(&msg)).await;
@@ -364,7 +441,11 @@ async fn handle_message(bot: Bot, msg: Message, state: AppState) -> ResponseResu
     }
 }
 
-async fn handle_callback_query(bot: Bot, q: CallbackQuery, state: AppState) -> ResponseResult<()> {
+async fn handle_callback_query(
+    bot: Client,
+    q: CallbackQuery,
+    state: AppState,
+) -> ResponseResult<()> {
     callbacks::handle_callback(bot, q, state).await
 }
 
@@ -375,29 +456,24 @@ async fn handle_my_chat_member_update(
     callbacks::handle_my_chat_member(mcm, state).await
 }
 
-const BOT_API_RETRY_MAX_SECS: u64 = 30;
+const STARTUP_RETRY_MAX_SECS: u64 = 30;
 
 fn startup_retry_delay(attempt: u32) -> std::time::Duration {
-    std::time::Duration::from_secs((2 * attempt as u64).min(BOT_API_RETRY_MAX_SECS))
+    std::time::Duration::from_secs((2 * attempt as u64).min(STARTUP_RETRY_MAX_SECS))
 }
 
-async fn wait_for_bot_api(bot: &Bot) -> anyhow::Result<String> {
+async fn wait_for_bot_api(bot: &Client) -> anyhow::Result<String> {
     let mut attempt = 0u32;
     loop {
         attempt = attempt.saturating_add(1);
-        match bot.get_me().await {
+        match get_me_probe(bot).await {
             Ok(me) => {
                 let username = me.username.clone().unwrap_or_default();
                 info!(username = %username, "bot api ready");
                 return Ok(username);
             }
-            Err(e)
-                if matches!(
-                    e,
-                    teloxide::RequestError::Api(teloxide::ApiError::InvalidToken)
-                ) =>
-            {
-                anyhow::bail!("Bot API rejected the token (invalid token): {}", e);
+            Err(e) if e.is_unauthorized() => {
+                anyhow::bail!("Telegram rejected the bot session (unauthorized): {}", e);
             }
             Err(e) => {
                 let delay = startup_retry_delay(attempt);
@@ -468,7 +544,7 @@ async fn register_cleanup_job(sched: &JobScheduler, state: AppState) -> anyhow::
 async fn register_pending_ops_sweep_job(
     sched: &JobScheduler,
     state: AppState,
-    bot: Bot,
+    bot: Client,
 ) -> anyhow::Result<()> {
     let expr = "0 */5 * * * *";
     sched
@@ -490,7 +566,7 @@ async fn register_pending_ops_sweep_job(
                     let lang = langpref::resolve_lang(&state, user_id, None).await;
                     crate::commands::retire_prompt(
                         &bot,
-                        teloxide::types::ChatId(chat_id),
+                        chat_id,
                         op.prompt_msg_id(),
                         i18n::t(lang, "timeout_cancelled"),
                     )
@@ -502,6 +578,27 @@ async fn register_pending_ops_sweep_job(
 
     info!("pending-ops sweep job registered");
     Ok(())
+}
+
+async fn apply_admin_scope_menu(bot: &Client, admin_id: i64, cmds: &[BotCommand]) -> bool {
+    let scope = BotCommandScope::Chat(admin_id.into());
+    let mut ok = true;
+    for (lang, list) in menu_variants(cmds) {
+        let mut req = bot.set_bot_commands(list).scope(scope.clone());
+        if let Some(l) = &lang {
+            req = req.language_code(l.clone());
+        }
+        if let Err(e) = req.await {
+            ok = false;
+            error!(
+                menu = "admin",
+                lang = %lang.unwrap_or_else(|| "en".into()),
+                error = %e,
+                "failed to set bot command menu"
+            );
+        }
+    }
+    ok
 }
 
 fn is_hidden_from_menu(cmd: &str) -> bool {
@@ -519,9 +616,9 @@ fn menu_language_codes() -> impl Iterator<Item = &'static str> {
         .map(Lang::db_value)
 }
 
-type MenuVariant = (Option<String>, Vec<teloxide::types::BotCommand>);
+type MenuVariant = (Option<String>, Vec<BotCommand>);
 
-fn menu_variants(cmds: &[teloxide::types::BotCommand]) -> Vec<MenuVariant> {
+fn menu_variants(cmds: &[BotCommand]) -> Vec<MenuVariant> {
     let mut out = Vec::with_capacity(Lang::ALL.len());
     out.push((None, cmds.to_vec()));
     for lang in Lang::ALL {
@@ -532,7 +629,7 @@ fn menu_variants(cmds: &[teloxide::types::BotCommand]) -> Vec<MenuVariant> {
             .iter()
             .map(|c| {
                 let desc = commands::menu_desc(lang, &c.command).unwrap_or(c.description.as_str());
-                teloxide::types::BotCommand::new(c.command.clone(), desc.to_string())
+                BotCommand::new(c.command.clone(), desc.to_string())
             })
             .collect();
         out.push((Some(lang.db_value().to_string()), localized));
@@ -547,8 +644,8 @@ mod tests {
     #[test]
     fn menu_variants_cover_en_fallback_and_every_translation() {
         let base = vec![
-            teloxide::types::BotCommand::new("/set", "Subscriptions"),
-            teloxide::types::BotCommand::new("/find", "Find message source"),
+            BotCommand::new("set", "Subscriptions"),
+            BotCommand::new("find", "Find message source"),
         ];
         let variants = menu_variants(&base);
         assert_eq!(variants.len(), Lang::ALL.len());
@@ -603,9 +700,9 @@ mod tests {
             .into_iter()
             .map(|c| c.command)
             .collect();
-        assert!(names.contains(&"/cookies".to_string()));
-        assert!(names.contains(&"/loget".to_string()));
-        assert!(names.contains(&"/start".to_string()));
+        assert!(names.contains(&"cookies".to_string()));
+        assert!(names.contains(&"loget".to_string()));
+        assert!(names.contains(&"start".to_string()));
 
         let all_cmds: Vec<_> = Command::bot_commands()
             .into_iter()
@@ -616,12 +713,12 @@ mod tests {
             .filter(|c| !is_admin_only_command(&c.command))
             .cloned()
             .collect();
-        assert!(!user_cmds.iter().any(|c| c.command == "/cookies"));
-        assert!(!user_cmds.iter().any(|c| c.command == "/loget"));
-        assert!(!user_cmds.iter().any(|c| c.command == "/start"));
-        assert!(all_cmds.iter().any(|c| c.command == "/cookies"));
-        assert!(all_cmds.iter().any(|c| c.command == "/loget"));
-        assert_eq!(all_cmds.last().map(|c| c.command.as_str()), Some("/about"));
+        assert!(!user_cmds.iter().any(|c| c.command == "cookies"));
+        assert!(!user_cmds.iter().any(|c| c.command == "loget"));
+        assert!(!user_cmds.iter().any(|c| c.command == "start"));
+        assert!(all_cmds.iter().any(|c| c.command == "cookies"));
+        assert!(all_cmds.iter().any(|c| c.command == "loget"));
+        assert_eq!(all_cmds.last().map(|c| c.command.as_str()), Some("about"));
     }
 
     #[test]
@@ -642,15 +739,16 @@ mod tests {
     }
 
     #[test]
-    fn bot_client_accepts_explicit_proxy_schemes() {
+    fn bot_proxy_accepts_supported_schemes() {
         for proxy in [
             "http://127.0.0.1:8080",
             "socks5://127.0.0.1:1080",
             "socks5h://127.0.0.1:1080",
         ] {
-            let client = build_bot_client(Some(proxy), std::time::Duration::from_secs(1));
-            assert!(client.is_ok(), "BOT_PROXY {proxy} should be accepted");
+            let parsed = parse_bot_proxy(Some(proxy));
+            assert!(parsed.is_ok(), "BOT_PROXY {proxy} should be accepted");
         }
-        assert!(build_bot_client(None, std::time::Duration::from_secs(1)).is_ok());
+        assert!(parse_bot_proxy(None).unwrap().is_none());
+        assert!(parse_bot_proxy(Some("ftp://127.0.0.1:21")).is_err());
     }
 }

@@ -1,7 +1,9 @@
-use teloxide::prelude::*;
-use teloxide::types::{
-    CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, ParseMode,
+use crate::errors::ResponseResult;
+use vaegram::enums::{ChatType, ParseMode};
+use vaegram::types::{
+    CallbackOrigin, CallbackQuery, Chat, InlineKeyboardButton, InlineKeyboardMarkup,
 };
+use vaegram::Client;
 
 use crate::callback_protocol::wire;
 use crate::db;
@@ -10,6 +12,19 @@ use crate::push::{no_preview, ContentMode, SourceDisplay};
 use crate::state::AppState;
 
 pub(crate) const PAGE_SIZE: usize = 10;
+
+pub(crate) fn is_private_chat(chat: &Chat) -> bool {
+    matches!(chat.kind, ChatType::Private | ChatType::Bot)
+}
+
+pub(crate) fn callback_message_location(q: &CallbackQuery) -> Option<(&Chat, i32)> {
+    match &q.origin {
+        CallbackOrigin::Message {
+            chat, message_id, ..
+        } => Some((chat.as_ref(), *message_id)),
+        _ => None,
+    }
+}
 
 pub(crate) fn chat_display_title(title: Option<&str>, chat_id: &str) -> String {
     title.unwrap_or(chat_id).to_string()
@@ -71,9 +86,9 @@ pub(crate) fn nav_row(
 }
 
 pub(crate) enum PageTarget<'a> {
-    Send(ChatId),
+    Send(i64),
     Edit(&'a CallbackQuery),
-    EditMessage(ChatId, teloxide::types::MessageId),
+    EditMessage(i64, i32),
 }
 
 pub(crate) fn close_kb(lang: Lang) -> InlineKeyboardMarkup {
@@ -81,7 +96,7 @@ pub(crate) fn close_kb(lang: Lang) -> InlineKeyboardMarkup {
 }
 
 pub(crate) async fn deliver(
-    bot: &Bot,
+    bot: &Client,
     target: &PageTarget<'_>,
     text: &str,
     kb: Option<InlineKeyboardMarkup>,
@@ -98,13 +113,11 @@ pub(crate) async fn deliver(
             req.await?;
         }
         PageTarget::Edit(q) => {
-            if let Some(m) = &q.message {
-                let chat = m.chat().id;
-                let mid = m.id();
-                bot.answer_callback_query(q.id.clone()).await.ok();
-                edit_or_send(bot, chat, mid, text, kb).await?;
+            if let Some((chat, mid)) = callback_message_location(q) {
+                bot.answer_callback_query(q.id).await.ok();
+                edit_or_send(bot, chat.id, mid, text, kb).await?;
             } else {
-                tracing::warn!(callback_id = %q.id, "deliver: q.message is None, cannot render page");
+                tracing::warn!(callback_id = %q.id, "deliver: callback has no chat message, cannot render page");
             }
         }
         PageTarget::EditMessage(chat, mid) => {
@@ -115,7 +128,7 @@ pub(crate) async fn deliver(
 }
 
 pub(crate) async fn deliver_error_page(
-    bot: &Bot,
+    bot: &Client,
     target: &PageTarget<'_>,
     lang: Lang,
     err_display: &str,
@@ -130,9 +143,9 @@ pub(crate) async fn deliver_error_page(
 }
 
 pub(crate) async fn edit_or_send(
-    bot: &Bot,
-    chat: ChatId,
-    mid: teloxide::types::MessageId,
+    bot: &Client,
+    chat: i64,
+    mid: i32,
     text: &str,
     kb: Option<InlineKeyboardMarkup>,
 ) -> ResponseResult<()> {
@@ -146,11 +159,7 @@ pub(crate) async fn edit_or_send(
     match req.await {
         Ok(_) => {}
         Err(e) => {
-            if matches!(
-                e,
-                teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)
-            ) || e.to_string().contains("not modified")
-            {
+            if e.is_message_not_modified() {
                 return Ok(());
             }
             let mut s = bot
@@ -167,7 +176,7 @@ pub(crate) async fn edit_or_send(
 }
 
 pub(crate) async fn render_cookies_panel(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     state: &AppState,
     lang: Lang,
@@ -215,7 +224,7 @@ pub(crate) async fn render_cookies_panel(
 }
 
 pub(crate) async fn render_channel_list(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     state: &AppState,
     user_id: i64,
@@ -301,7 +310,7 @@ pub(crate) async fn render_channel_list(
 }
 
 pub(crate) async fn render_language_picker(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     lang: Lang,
 ) -> ResponseResult<()> {
@@ -325,7 +334,7 @@ pub(crate) async fn render_language_picker(
 }
 
 pub(crate) async fn render_channel_page(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     chat_id: &str,
     state: &AppState,
@@ -418,7 +427,7 @@ pub(crate) async fn render_channel_page(
 }
 
 pub(crate) async fn load_sub_or_deliver(
-    bot: &Bot,
+    bot: &Client,
     target: &PageTarget<'_>,
     db: &crate::db::Db,
     sub_id: i64,
@@ -444,7 +453,7 @@ pub(crate) async fn load_sub_or_deliver(
 }
 
 pub(crate) async fn render_feed_page(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     sub_id: i64,
     state: &AppState,
@@ -675,7 +684,7 @@ pub(crate) fn fmt_source_display(lang: Lang, s: &str) -> &'static str {
 }
 
 pub(crate) async fn render_feed_filter(
-    bot: &Bot,
+    bot: &Client,
     target: PageTarget<'_>,
     sub_id: i64,
     state: &AppState,
