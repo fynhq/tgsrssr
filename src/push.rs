@@ -621,7 +621,11 @@ fn split_rich_docs<'a>(docs: &[&'a MediaItem]) -> (Vec<&'a MediaItem>, Vec<&'a M
     let mut rich = Vec::new();
     let mut follow = Vec::new();
     for item in docs {
-        if item.kind == MediaKind::Image && !item.is_retweet && !item.is_gif {
+        if item.kind == MediaKind::Image
+            && !item.is_retweet
+            && !item.is_gif
+            && crate::media::rich_image_doc_eligible(&item.path)
+        {
             rich.push(*item);
         } else {
             follow.push(*item);
@@ -2674,22 +2678,31 @@ mod tests {
 
     #[test]
     fn split_rich_docs_keeps_audio_files_gifs_and_retweets_out() {
-        let doc_image = mk_item("d0", MediaKind::Image, false);
+        let mut doc_image = mk_item("d0", MediaKind::Image, false);
+        doc_image.path = std::path::PathBuf::from("d0.png");
         let audio = mk_item("d1", MediaKind::Other, false);
         let file = mk_item("d2", MediaKind::Other, false);
         let gif = mk_item("d3", MediaKind::Image, true);
         let mut retweet = mk_item("d4", MediaKind::Image, false);
         retweet.is_retweet = true;
+        let mut webp_doc = mk_item("d5", MediaKind::Image, false);
+        webp_doc.path = std::path::PathBuf::from("d5.webp");
+        let mut bmp_doc = mk_item("d6", MediaKind::Image, false);
+        bmp_doc.path = std::path::PathBuf::from("d6.bmp");
 
-        let (rich, follow) = split_rich_docs(&[&doc_image, &audio, &file, &gif, &retweet]);
+        let (rich, follow) = split_rich_docs(&[
+            &doc_image, &audio, &file, &gif, &retweet, &webp_doc, &bmp_doc,
+        ]);
 
         assert_eq!(rich.len(), 1);
         assert_eq!(rich[0].content_hash, "d0");
-        assert_eq!(follow.len(), 4);
+        assert_eq!(follow.len(), 6);
         assert_eq!(follow[0].content_hash, "d1");
         assert_eq!(follow[1].content_hash, "d2");
         assert_eq!(follow[2].content_hash, "d3");
         assert_eq!(follow[3].content_hash, "d4");
+        assert_eq!(follow[4].content_hash, "d5");
+        assert_eq!(follow[5].content_hash, "d6");
     }
 
     #[test]

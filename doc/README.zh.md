@@ -102,7 +102,7 @@ BOT_TOKEN=xxx TG_API_ID=12345 TG_API_HASH=xxx ADMIN_USER_IDS=123 ./tgsrssr
 
 - **内容模式**：`title_link` / `title_summary`（140 字摘要，只下载首个图片/视频）/ `title_content` / `title_only` / `content_only` / `media_only`；**来源显示**：`source` / `author` / `none`。
 - 长文按可见长度分段（正文 4096 / 媒体说明 1024 UTF-16 码元），后续分段引用第一条；HTML 解析失败降级纯文本。
-- 图片与视频可混排同一相册（每册最多 10 项、单条最多 30 项），GIF 单独发送；超限大图、长图及 sendPhoto 不支持的格式（AVIF/SVG/HEIC/TIFF 等）转文档保留原图（WebP/BMP 尺寸允许时按图片发送），转文档媒体成组发送。
+- 图片与视频可混排同一相册（每册最多 10 项、单条最多 30 项），GIF 单独发送；sendPhoto 不支持的格式（WebP/BMP/AVIF/HEIC/TIFF/SVG）在尺寸允许时转 PNG 按图片发送；超限大图、长图、动图及转码失败保留原格式转文档；转文档媒体成组发送。
 - 流式下载防 OOM，内容哈希 + file_id 去重；视频自动附缩略图与时长；可选图片中转反代；视频超限降级纯文本并通知（`NOTIFY_OVERSIZED_MEDIA=false` 可关闭超限告警）。
 
 ## 可靠性与调度

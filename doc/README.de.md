@@ -102,7 +102,7 @@ Lokales RSSHub: Der SSRF-Schutz lehnt private/loopback-Adressen standardmäßig 
 
 - **Inhaltsmodi**: `title_link` / `title_summary` (140-Zeichen-Zusammenfassung, lädt nur das erste Bild/Video herunter) / `title_content` / `title_only` / `content_only` / `media_only`; **Quellenanzeige**: `source` / `author` / `none`.
 - Langtext wird nach sichtbarer Länge aufgeteilt (Text 4096 / Medien-Caption 1024 UTF-16-Codeeinheiten); spätere Teile antworten auf den ersten; HTML-Parse-Fehler fallen auf reinen Text zurück.
-- Fotos und Videos können sich ein Album teilen (max. 10 pro Album, 30 pro Eintrag); GIFs werden separat gesendet. Zu große/zu lange Bilder und von sendPhoto nicht unterstützte Formate (AVIF, SVG, HEIC, TIFF usw.) werden als Dokumente gesendet, um das Original zu erhalten (WebP/BMP werden als Fotos gesendet, wenn die Abmessungen es erlauben); Dokument-Medien werden gruppiert.
+- Fotos und Videos können sich ein Album teilen (max. 10 pro Album, 30 pro Eintrag); GIFs werden separat gesendet. Statische Bilder in von sendPhoto nicht unterstützten Formaten (WebP, BMP, AVIF, HEIC, TIFF, SVG) werden in PNG umgewandelt und als Fotos gesendet, wenn die Abmessungen es erlauben; zu große/zu lange Bilder, Animationen und fehlgeschlagene Umwandlungen bleiben als Dokumente erhalten; Dokument-Medien werden gruppiert.
 - Streaming-Downloads vermeiden OOM; Inhalts-Hash + file_id-Deduplizierung; Videos enthalten Thumbnails und Dauer; optionaler Bild-Relay-Proxy; zu große Videos fallen mit Hinweis auf Text zurück (`NOTIFY_OVERSIZED_MEDIA=false` schaltet Hinweise auf zu große Medien stumm).
 
 ## Zuverlässigkeit & Planung

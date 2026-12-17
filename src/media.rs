@@ -30,6 +30,16 @@ static RE_IMG_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
 static RE_IMG_DATA_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"<img\b[^>]*?\bdata-src\s*=\s*["']([^"']+)["']"#).unwrap()
 });
+static RE_SVG_DIM: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)\s(width|height)\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)\s*(?:px)?\s*["']"#)
+        .unwrap()
+});
+static RE_SVG_VIEWBOX: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)\sviewBox\s*=\s*["']\s*[-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)\s*[,\s]\s*[-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*["']"#,
+    )
+    .unwrap()
+});
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MediaItem {
@@ -403,6 +413,39 @@ fn detect_image_ext(head: &[u8]) -> Option<&'static str> {
     None
 }
 
+// Extended WebP starts with a VP8X chunk whose flags byte (offset 20) carries the animation bit.
+fn webp_is_animated(head: &[u8]) -> bool {
+    head.len() >= 21 && &head[12..16] == b"VP8X" && (head[20] & 0x02) != 0
+}
+
+fn ftyp_has_brand(head: &[u8], brand: &[u8; 4]) -> bool {
+    if head.len() < 16 || &head[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    let end = box_len.min(head.len());
+    if &head[8..12] == brand {
+        return true;
+    }
+    let mut off = 16;
+    while off + 4 <= end {
+        if &head[off..off + 4] == brand {
+            return true;
+        }
+        off += 4;
+    }
+    false
+}
+
+fn image_is_animated(ext: &str, head: &[u8]) -> bool {
+    match ext {
+        "webp" => webp_is_animated(head),
+        "avif" => ftyp_has_brand(head, b"avis"),
+        "heic" => ftyp_has_brand(head, b"msf1") || ftyp_has_brand(head, b"avis"),
+        _ => false,
+    }
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -503,6 +546,20 @@ fn sniff_image_ext(path: &std::path::Path) -> Option<&'static str> {
         }
     };
     detect_image_ext(&head[..n])
+}
+
+fn sniff_image_animated(path: &std::path::Path, ext: &str) -> bool {
+    use std::io::Read;
+    if !matches!(ext, "webp" | "avif" | "heic") {
+        return false;
+    }
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut head = [0u8; 128];
+    let n = f.read(&mut head).unwrap_or(0);
+    image_is_animated(ext, &head[..n])
 }
 
 fn looks_like_gif(mime: &str, url: &str) -> bool {
@@ -1218,7 +1275,7 @@ async fn download_one(
             }
         }
     }
-    let (tmp_path, size, content_hash) = match result? {
+    let (mut tmp_path, mut size, content_hash) = match result? {
         RawOutcome::File {
             path,
             size,
@@ -1249,6 +1306,15 @@ async fn download_one(
         warn!(url = %url, "video content is not a recognized container, dropping");
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Ok(DownloadOutcome::InvalidContent);
+    }
+    if *kind == MediaKind::Image {
+        if let Some((png_path, png_size)) =
+            convert_image_to_png(&tmp_path, &ext, cap, outbound).await
+        {
+            tmp_path = png_path;
+            ext = "png".to_string();
+            size = png_size;
+        }
     }
     let name = format!(
         "{}_{}.{}{}",
@@ -1324,6 +1390,165 @@ pub fn photo_format_compatible(path: &std::path::Path) -> bool {
     )
 }
 
+// Telegram rejects WebP documents in rich <tg-document> blocks (400 RICH_MESSAGE_DOCUMENT_INVALID,
+// sticker classification); only photo-compatible image formats may enter the rich media array.
+pub fn rich_image_doc_eligible(path: &std::path::Path) -> bool {
+    photo_format_compatible(path)
+}
+
+fn image_transcode_demuxer(ext: &str) -> Option<&'static str> {
+    match ext {
+        "webp" => Some("webp_pipe"),
+        "bmp" => Some("bmp_pipe"),
+        "tiff" => Some("tiff_pipe"),
+        "svg" => Some("svg_pipe"),
+        "avif" | "heic" => Some("mov"),
+        _ => None,
+    }
+}
+
+fn image_photo_convertible(
+    ext: &str,
+    animated: bool,
+    width: u32,
+    height: u32,
+    aspect_threshold: f64,
+) -> bool {
+    image_transcode_demuxer(ext).is_some()
+        && !animated
+        && width > 0
+        && height > 0
+        && !image_goes_to_doc(0, width, height, aspect_threshold)
+}
+
+fn find_svg_root_tag(text: &str) -> Option<&str> {
+    let mut search = 0;
+    while let Some(rel) = text[search..].find("<svg") {
+        let start = search + rel;
+        let rest = &text[start..];
+        let after = rest[4..].chars().next();
+        if matches!(after, Some(c) if c.is_whitespace() || c == '>') {
+            let mut quote: Option<char> = None;
+            for (i, c) in rest.char_indices() {
+                match quote {
+                    Some(q) => {
+                        if c == q {
+                            quote = None;
+                        }
+                    }
+                    None => match c {
+                        '"' | '\'' => quote = Some(c),
+                        '>' => return Some(&rest[..=i]),
+                        _ => {}
+                    },
+                }
+            }
+            return None;
+        }
+        search = start + 4;
+    }
+    None
+}
+
+fn svg_tag_size(tag: &str) -> Option<(u32, u32)> {
+    let mut width: Option<f64> = None;
+    let mut height: Option<f64> = None;
+    for caps in RE_SVG_DIM.captures_iter(tag) {
+        let value: f64 = caps[2].parse().ok()?;
+        if caps[1].eq_ignore_ascii_case("width") {
+            if width.is_none() {
+                width = Some(value);
+            }
+        } else if height.is_none() {
+            height = Some(value);
+        }
+    }
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        _ => {
+            let caps = RE_SVG_VIEWBOX.captures(tag)?;
+            (caps[1].parse::<f64>().ok()?, caps[2].parse::<f64>().ok()?)
+        }
+    };
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let (w, h) = (w.ceil() as u32, h.ceil() as u32);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn svg_intrinsic_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 16384];
+    let n = f.read(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    svg_tag_size(find_svg_root_tag(&text)?)
+}
+
+async fn convert_image_to_png(
+    path: &std::path::Path,
+    ext: &str,
+    cap: u64,
+    outbound: &std::path::Path,
+) -> Option<(PathBuf, u64)> {
+    let demuxer = image_transcode_demuxer(ext)?;
+    let animated = sniff_image_animated(path, ext);
+    let (width, height) = if ext == "svg" {
+        svg_intrinsic_size(path).unwrap_or((0, 0))
+    } else {
+        match imagesize::size(path) {
+            Ok(dim) => (dim.width as u32, dim.height as u32),
+            Err(_) => (0, 0),
+        }
+    };
+    if !image_photo_convertible(
+        ext,
+        animated,
+        width,
+        height,
+        crate::config::LONG_IMAGE_ASPECT_RATIO,
+    ) {
+        return None;
+    }
+    let tmp = outbound.join(format!(".tmp_{}.png", uuid::Uuid::new_v4()));
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.arg("-y")
+        .args(["-nostdin", "-v", "error"])
+        .args(["-protocol_whitelist", "pipe,file"]);
+    if ext == "svg" {
+        let width = width.to_string();
+        let height = height.to_string();
+        cmd.args(["-width", &width, "-height", &height, "-keep_ar", "0"]);
+    }
+    cmd.args(["-f", demuxer, "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-c:v", "png", "-f", "image2"])
+        .arg(&tmp);
+    let ok = run_tool_with_timeout("ffmpeg", cmd)
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let png_size = match tokio::fs::metadata(&tmp).await {
+        Ok(meta) if ok && meta.len() > 0 && meta.len() <= MAX_PHOTO_BYTES && meta.len() <= cap => {
+            meta.len()
+        }
+        _ => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return None;
+        }
+    };
+    if let Err(e) = tokio::fs::remove_file(path).await {
+        debug!(path = %path.display(), error = %e, "image conversion source cleanup failed; keeping original");
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+    Some((tmp, png_size))
+}
+
 // vaegram names a photo upload from the path basename, so photos travel as bytes under the logical name.
 pub async fn read_photo_upload(path: &std::path::Path) -> std::io::Result<(String, Vec<u8>)> {
     let name = logical_file_name(path);
@@ -1368,6 +1593,43 @@ pub fn image_sends_as_document(item: &MediaItem, aspect_threshold: f64) -> bool 
             || image_goes_to_doc(item.size, item.width, item.height, aspect_threshold))
 }
 
+async fn wait_tool_output(
+    tool: &str,
+    child: tokio::process::Child,
+) -> Option<std::process::Output> {
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output()).await;
+    match result {
+        Ok(Ok(o)) => Some(o),
+        Ok(Err(e)) => {
+            tracing::warn!(tool = tool, error = %e, "media tool wait failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(tool = tool, "media tool timed out after 30s");
+            None
+        }
+    }
+}
+
+async fn run_tool_with_timeout(
+    tool: &str,
+    mut cmd: tokio::process::Command,
+) -> Option<std::process::Output> {
+    cmd.kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            tracing::warn!(tool = tool, error = %e, "media tool spawn failed (missing binary?)");
+            return None;
+        }
+    };
+    wait_tool_output(tool, child).await
+}
+
 async fn run_tool_with_stdin_timeout(
     tool: &str,
     mut cmd: tokio::process::Command,
@@ -1391,20 +1653,9 @@ async fn run_tool_with_stdin_timeout(
         tokio::io::copy(&mut file, &mut stdin).await?;
         Ok::<(), std::io::Error>(())
     });
-    let result =
-        tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output()).await;
+    let out = wait_tool_output(tool, child).await;
     let _ = writer.await;
-    match result {
-        Ok(Ok(o)) => Some(o),
-        Ok(Err(e)) => {
-            tracing::warn!(tool = tool, error = %e, "media tool wait failed");
-            None
-        }
-        Err(_) => {
-            tracing::warn!(tool = tool, "media tool timed out after 30s");
-            None
-        }
-    }
+    out
 }
 
 fn stored_thumb_path(path: &Path) -> PathBuf {
@@ -1941,6 +2192,110 @@ mod tests {
         assert_eq!(detect_image_ext(b"GIF89a..."), Some("gif"));
         assert_eq!(detect_image_ext(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
         assert_eq!(detect_image_ext(b"not an image"), None);
+    }
+
+    #[test]
+    fn webp_animation_flag_is_read_from_the_vp8x_flags_byte() {
+        let mut animated = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        animated.push(0x02);
+        animated.extend_from_slice(&[0u8; 10]);
+        assert!(webp_is_animated(&animated));
+        let mut still = animated.clone();
+        still[20] = 0x10;
+        assert!(!webp_is_animated(&still));
+        assert!(!webp_is_animated(b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0"));
+        assert!(!webp_is_animated(b"RIFF"));
+    }
+
+    #[test]
+    fn ftyp_brands_mark_animated_avif_and_heif_sequences() {
+        let avis = b"\0\0\0\x18ftypavis\0\0\0\0mif1avis".to_vec();
+        assert!(ftyp_has_brand(&avis, b"avis"));
+        assert!(image_is_animated("avif", &avis));
+        assert!(!image_is_animated(
+            "avif",
+            b"\0\0\0\x18ftypavif\0\0\0\0avifmif1"
+        ));
+        assert!(!ftyp_has_brand(
+            b"\0\0\0\x18ftypheic\0\0\0\0mif1heic",
+            b"avis"
+        ));
+        assert!(image_is_animated(
+            "heic",
+            b"\0\0\0\x18ftypmsf1\0\0\0\0msf1heic"
+        ));
+        assert!(!ftyp_has_brand(b"not-ftyp-xxxx", b"avis"));
+        assert!(!ftyp_has_brand(b"", b"avis"));
+    }
+
+    #[test]
+    fn image_photo_conversion_requires_static_supported_format_within_photo_limits() {
+        assert!(image_photo_convertible("webp", false, 1200, 800, 8.0));
+        assert!(image_photo_convertible("bmp", false, 1200, 800, 8.0));
+        assert!(image_photo_convertible("avif", false, 1200, 800, 8.0));
+        assert!(image_photo_convertible("heic", false, 1200, 800, 8.0));
+        assert!(image_photo_convertible("tiff", false, 1200, 800, 8.0));
+        assert!(image_photo_convertible("svg", false, 1200, 800, 8.0));
+        assert!(!image_photo_convertible("jpg", false, 1200, 800, 8.0));
+        assert!(!image_photo_convertible("png", false, 1200, 800, 8.0));
+        assert!(!image_photo_convertible("gif", false, 1200, 800, 8.0));
+        assert!(!image_photo_convertible("webp", true, 1200, 800, 8.0));
+        assert!(!image_photo_convertible("webp", false, 1000, 9000, 8.0));
+        assert!(!image_photo_convertible("webp", false, 0, 0, 8.0));
+    }
+
+    #[test]
+    fn svg_intrinsic_size_reads_root_tag_attributes() {
+        assert_eq!(
+            svg_tag_size(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800">"#),
+            Some((1200, 800))
+        );
+        assert_eq!(
+            svg_tag_size(r#"<svg width="24px" height='12px' stroke-width="8">"#),
+            Some((24, 12))
+        );
+        assert_eq!(
+            svg_tag_size(r#"<svg viewBox="0 0 640 480" width="100%" height="100%">"#),
+            Some((640, 480))
+        );
+        assert_eq!(
+            svg_tag_size(r#"<svg viewBox="0,0,64.5,32">"#),
+            Some((65, 32))
+        );
+        assert_eq!(svg_tag_size(r#"<svg width="10%" height="10%">"#), None);
+        assert_eq!(svg_tag_size(r#"<svg width="0" height="10">"#), None);
+    }
+
+    #[test]
+    fn find_svg_root_tag_skips_declarations_and_foreign_svg_words() {
+        let doc =
+            "<?xml version=\"1.0\"?><!-- <svgx> --><svg width=\"10\" height=\"20\"><rect/></svg>";
+        assert_eq!(
+            find_svg_root_tag(doc),
+            Some("<svg width=\"10\" height=\"20\">")
+        );
+        assert_eq!(
+            find_svg_root_tag("<html><body>no vector</body></html>"),
+            None
+        );
+        assert_eq!(
+            find_svg_root_tag("<svg viewBox=\"0 0 4 4\" data-x=\"a>b\">"),
+            Some("<svg viewBox=\"0 0 4 4\" data-x=\"a>b\">")
+        );
+    }
+
+    #[test]
+    fn rich_image_doc_eligible_only_accepts_photo_compatible_formats() {
+        assert!(rich_image_doc_eligible(std::path::Path::new("a.png.tgsr")));
+        assert!(rich_image_doc_eligible(std::path::Path::new("a.jpg")));
+        assert!(!rich_image_doc_eligible(std::path::Path::new(
+            "a.webp.tgsr"
+        )));
+        assert!(!rich_image_doc_eligible(std::path::Path::new("a.bmp.tgsr")));
+        assert!(!rich_image_doc_eligible(std::path::Path::new("a.avif")));
+        assert!(!rich_image_doc_eligible(std::path::Path::new("a.heic")));
+        assert!(!rich_image_doc_eligible(std::path::Path::new("a.tiff")));
+        assert!(!rich_image_doc_eligible(std::path::Path::new("a.svg")));
     }
 
     #[test]

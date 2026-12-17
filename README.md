@@ -102,7 +102,7 @@ Local RSSHub: SSRF protection rejects private/loopback addresses by default; add
 
 - **Content modes**: `title_link` / `title_summary` (140-char summary, downloads only the first image/video) / `title_content` / `title_only` / `content_only` / `media_only`; **source display**: `source` / `author` / `none`.
 - Long text is split by visible length (body 4096 / media caption 1024 UTF-16 code units); later parts reply to the first; HTML parse failures fall back to plain text.
-- Photos and videos can share one album (max 10 per album, 30 per entry); GIFs are sent separately. Oversized/long images and formats not supported by sendPhoto (AVIF, SVG, HEIC, TIFF, etc.) are sent as documents to preserve the original (WebP/BMP are sent as photos when dimensions allow); document media is grouped.
+- Photos and videos can share one album (max 10 per album, 30 per entry); GIFs are sent separately. Static images in formats not supported by sendPhoto (WebP, BMP, AVIF, HEIC, TIFF, SVG) are converted to PNG and sent as photos when dimensions allow; oversized/long images, animations and failed conversions stay documents to preserve the original; document media is grouped.
 - Streaming downloads avoid OOM; content hash + file_id dedup; videos include thumbnails and duration; optional image relay proxy; oversized videos fall back to text with a notice (`NOTIFY_OVERSIZED_MEDIA=false` mutes oversized-media notices).
 
 ## Reliability & Scheduling
