@@ -1316,10 +1316,11 @@ fn logical_extension(path: &Path) -> Option<String> {
         .map(|e| e.to_ascii_lowercase())
 }
 
+// sendPhoto rejects .webp/.bmp with PHOTO_EXT_INVALID; those formats must use the document path.
 pub fn photo_format_compatible(path: &std::path::Path) -> bool {
     matches!(
         logical_extension(path).as_deref(),
-        Some("jpg") | Some("jpeg") | Some("png") | Some("webp") | Some("bmp")
+        Some("jpg") | Some("jpeg") | Some("png")
     )
 }
 
@@ -1634,10 +1635,10 @@ mod tests {
         assert!(photo_format_compatible(std::path::Path::new("a.jpg")));
         assert!(photo_format_compatible(std::path::Path::new("a.JPEG")));
         assert!(photo_format_compatible(std::path::Path::new("a.png")));
-        assert!(photo_format_compatible(std::path::Path::new("a.webp")));
-        assert!(photo_format_compatible(std::path::Path::new("a.WEBP")));
-        assert!(photo_format_compatible(std::path::Path::new("a.bmp")));
-        assert!(photo_format_compatible(std::path::Path::new("a.BMP")));
+        assert!(!photo_format_compatible(std::path::Path::new("a.webp")));
+        assert!(!photo_format_compatible(std::path::Path::new("a.WEBP")));
+        assert!(!photo_format_compatible(std::path::Path::new("a.bmp")));
+        assert!(!photo_format_compatible(std::path::Path::new("a.BMP")));
         assert!(!photo_format_compatible(std::path::Path::new("a.gif")));
         assert!(!photo_format_compatible(std::path::Path::new("a.avif")));
         assert!(!photo_format_compatible(std::path::Path::new("a.svg")));
@@ -1647,8 +1648,10 @@ mod tests {
         assert!(photo_format_compatible(std::path::Path::new("a.jpg.tgsr")));
         assert!(photo_format_compatible(std::path::Path::new("a.JPEG.tgsr")));
         assert!(photo_format_compatible(std::path::Path::new("a.png.tgsr")));
-        assert!(photo_format_compatible(std::path::Path::new("a.webp.tgsr")));
-        assert!(photo_format_compatible(std::path::Path::new("a.bmp.tgsr")));
+        assert!(!photo_format_compatible(std::path::Path::new(
+            "a.webp.tgsr"
+        )));
+        assert!(!photo_format_compatible(std::path::Path::new("a.bmp.tgsr")));
         assert!(!photo_format_compatible(std::path::Path::new("a.gif.tgsr")));
         assert!(!photo_format_compatible(std::path::Path::new(
             "a.avif.tgsr"
