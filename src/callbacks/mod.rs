@@ -250,8 +250,6 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
                 {
                     bot.delete_messages(chat_id, &[msg_id]).await.ok();
                 }
-            } else {
-                bot.answer_callback_query(qid).await.ok();
             }
         }
         data::CallbackOp::Cookies => {
@@ -261,32 +259,26 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
                 if let Some(p) = crate::platforms::find_platform(pid) {
                     if !p.needs_cookie {
                         bot.answer_callback_query(qid)
-                            .text(i18n::t(lang, "ck_no_need").replacen("{}", p.label, 1))
+                            .text(i18n::fill(i18n::t(lang, "ck_no_need"), &[p.label]))
                             .await.ok();
                     } else {
-                    let origin = callback_message_location(&q);
-                    if !origin.map(|(chat, _)| is_private_chat(chat)).unwrap_or(false) {
-                        bot.answer_callback_query(qid)
-                            .text(i18n::t(lang, "ck_private_only"))
-                            .await.ok();
-                    } else {
-                    let chat = origin.map(|(chat, _)| chat.id);
-                    let panel_msg_id = origin.map(|(_, mid)| mid).unwrap_or(0);
-                    if let Some(chat) = chat {
+                    let Some((chat, panel_msg_id)) = callback_message_location(&q) else {
                         bot.answer_callback_query(qid).await.ok();
-                        let prompt_text = i18n::t(lang, "ck_prompt").replacen("{}", p.label, 1);
-                        let platform_id = p.id.to_string();
-                        start_pending_op(&bot, &state, chat, user_id, prompt_text, false, lang, |prompt_msg_id| {
-                            crate::state::PendingOp::SetCookie {
-                                platform: platform_id,
-                                prompt_msg_id,
-                                panel_msg_id,
-                                lang,
-                                created_at: std::time::Instant::now(),
-                            }
-                        }).await?;
-                    }
-                    }
+                        return Ok(());
+                    };
+                    let chat = chat.id;
+                    bot.answer_callback_query(qid).await.ok();
+                    let prompt_text = i18n::fill(i18n::t(lang, "ck_prompt"), &[p.label]);
+                    let platform_id = p.id.to_string();
+                    start_pending_op(&bot, &state, chat, user_id, prompt_text, false, lang, |prompt_msg_id| {
+                        crate::state::PendingOp::SetCookie {
+                            platform: platform_id,
+                            prompt_msg_id,
+                            panel_msg_id,
+                            lang,
+                            created_at: std::time::Instant::now(),
+                        }
+                    }).await?;
                     }
                 } else {
                     tracing::warn!(platform = %pid, "ck: unknown platform id in callback");

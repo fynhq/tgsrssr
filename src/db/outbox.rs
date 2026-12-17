@@ -134,7 +134,7 @@ pub async fn delete_ineligible_owner_outbox_before(
 
 pub async fn outbox_get(db: &Db, id: i64) -> anyhow::Result<Option<OutboxRow>> {
     let row = sqlx::query_as::<_, OutboxRow>(
-        "SELECT id, chat_id, feed_url, entry_id, feed_title, entry_json, media_json, meta_json, content_mode, source_display, link_preview, caption_above_media, author, attempts, next_retry_at, created_at, first_attempt_at, last_error FROM outbox WHERE id = ?",
+        "SELECT id, chat_id, feed_url, entry_id, feed_title, entry_json, media_json, meta_json, content_mode, source_display, link_preview, caption_above_media, author, attempts, created_at, first_attempt_at, last_error FROM outbox WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(db)

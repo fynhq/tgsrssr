@@ -27,6 +27,7 @@ const MAX_SEND_FAILURES: i64 = 3;
 const OUTBOX_PER_FEED_LIMIT: i64 = 20;
 
 const SCHEDULER_INTERVAL_MINUTES: u64 = 5;
+pub(crate) const EVERY_5_MINUTES_CRON: &str = "0 */5 * * * *";
 
 pub async fn register_fetch_job(
     sched: &JobScheduler,
@@ -68,7 +69,7 @@ pub async fn register_heal_job(
 ) -> anyhow::Result<()> {
     const AUTO_HEAL_FETCH_COOLDOWN_MINUTES: i64 = 180;
     const AUTO_HEAL_SEND_COOLDOWN_MINUTES: i64 = 15;
-    let expr = "0 */5 * * * *";
+    let expr = EVERY_5_MINUTES_CRON;
 
     sched
         .add(Job::new_async(expr, move |_uuid, _l| {
@@ -229,6 +230,7 @@ async fn run_fetch_cycle(
         }
     };
     let stats = std::sync::Arc::new(PlatRoundStats::default());
+    let proxy_breaker = std::sync::Arc::new(ProxyBreaker::default());
 
     let (platform_subs, rss_subs): (Vec<_>, Vec<_>) = due
         .into_iter()
@@ -241,6 +243,7 @@ async fn run_fetch_cycle(
         let state = state.clone();
         let bot = bot.clone();
         let stats = stats.clone();
+        let proxy_breaker = proxy_breaker.clone();
         let process_sem = process_sem.clone();
         let feed_url = sub.feed_url.clone();
         handles.push((
@@ -250,7 +253,7 @@ async fn run_fetch_cycle(
                     tokio::time::sleep(std::time::Duration::from_millis(600 * idx as u64)).await;
                 }
                 let _permit = process_sem.acquire_owned().await?;
-                process_feed(&state, &bot, sub, cfg, &stats).await
+                process_feed(&state, &bot, sub, cfg, &stats, &proxy_breaker).await
             }),
         ));
     }
@@ -282,26 +285,29 @@ async fn run_fetch_cycle(
         let sub_id = sub.id;
         let feed_url = sub.feed_url.clone();
         let chat_id = sub.chat_id.clone();
-        let ok = match process_feed(state, bot, sub, cfg, &stats).await {
+        let ok = match process_feed(state, bot, sub, cfg, &stats, &proxy_breaker).await {
             Ok(FeedStatus::Ok) => {
                 plat_ok += 1;
-                true
+                Some(true)
             }
             Ok(FeedStatus::Failed) => {
                 plat_fail += 1;
-                false
+                Some(false)
             }
+            Ok(FeedStatus::Skipped) => None,
             Err(e) => {
                 plat_fail += 1;
                 error!(feed = %feed_url, chat_id = %chat_id, error = %e, "platform feed processing failed");
-                false
+                Some(false)
             }
         };
-        if let Some(active_ids) = active_platform_ids.as_ref().and_then(|map| map.get(p)) {
-            let mut health = platform_health
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            health.record(p, active_ids, sub_id, ok);
+        if let Some(ok) = ok {
+            if let Some(active_ids) = active_platform_ids.as_ref().and_then(|map| map.get(p)) {
+                let mut health = platform_health
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                health.record(p, active_ids, sub_id, ok);
+            }
         }
     }
 
@@ -311,6 +317,7 @@ async fn run_fetch_cycle(
         match handle.await {
             Ok(Ok(FeedStatus::Ok)) => rss_ok += 1,
             Ok(Ok(FeedStatus::Failed)) => rss_fail += 1,
+            Ok(Ok(FeedStatus::Skipped)) => {}
             Ok(Err(e)) => {
                 rss_fail += 1;
                 error!(feed = %feed_url, error = %e, "feed processing failed")
@@ -402,10 +409,47 @@ async fn run_fetch_cycle(
 }
 
 const FEED_DEADLINE_SECS: u64 = 240;
+const PROXY_FAILURE_THRESHOLD: usize = 3;
+
+#[derive(Default)]
+struct ProxyBreaker {
+    consecutive_failures: std::sync::atomic::AtomicUsize,
+    open: std::sync::atomic::AtomicBool,
+}
+
+impl ProxyBreaker {
+    fn is_open(&self) -> bool {
+        self.open.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn record_success(&self) {
+        self.consecutive_failures
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    fn record_failure(&self, err: &anyhow::Error) {
+        if !policy::is_proxy_transport_failure(err) {
+            return;
+        }
+        let count = self
+            .consecutive_failures
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        if count >= PROXY_FAILURE_THRESHOLD
+            && !self.open.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            warn!(
+                threshold = PROXY_FAILURE_THRESHOLD,
+                "RSS proxy unreachable; deferring remaining proxy sources this round"
+            );
+        }
+    }
+}
 
 enum FeedStatus {
     Ok,
     Failed,
+    Skipped,
 }
 
 async fn entry_already_handled(
@@ -513,9 +557,10 @@ async fn handle_send_failure(ctx: &SendFailureCtx<'_>) -> anyhow::Result<policy:
                 } else {
                     feed_title
                 };
-                let msg = i18n::t(lang, "notif_outbox_full")
-                    .replacen("{}", &push::escape_html(name), 1)
-                    .replacen("{}", &OUTBOX_PER_FEED_LIMIT.to_string(), 1);
+                let msg = i18n::fill(
+                    i18n::t(lang, "notif_outbox_full"),
+                    &[&push::escape_html(name), &OUTBOX_PER_FEED_LIMIT.to_string()],
+                );
                 notify_owner_html(bot, state, &cfg.chat_id, &msg).await;
             }
             Ok(false) => {}
@@ -697,10 +742,9 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
                         lang,
                         i18n::t(lang, "notif_abandoned"),
                         feed_title,
-                        &i18n::t(lang, "notif_media_dl_fail").replacen(
-                            "{}",
-                            &fail_count.to_string(),
-                            1,
+                        &i18n::fill(
+                            i18n::t(lang, "notif_media_dl_fail"),
+                            &[&fail_count.to_string()],
                         ),
                         "label_entry",
                         &entry_link,
@@ -723,9 +767,13 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
                             owner_id,
                             feed_title,
                             &notify_warnings,
-                            &i18n::t(lang, "notif_dl_note")
-                                .replacen("{}", &fail_count.to_string(), 1)
-                                .replacen("{}", &policy::MEDIA_DL_MAX_RETRIES.to_string(), 1),
+                            &i18n::fill(
+                                i18n::t(lang, "notif_dl_note"),
+                                &[
+                                    &fail_count.to_string(),
+                                    &policy::MEDIA_DL_MAX_RETRIES.to_string(),
+                                ],
+                            ),
                             None,
                             &entry_link,
                         )
@@ -771,8 +819,10 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
             policy::MediaRetryStep::Degrade { fail_count } => {
                 warn!(entry_id = %eid, feed = %cfg.feed_url, count = fail_count, "media download retries exhausted, degrading entry");
                 db::delete_setting(&state.db, &retry_key).await.ok();
-                dl_retry_note =
-                    i18n::t(lang, "notif_dl_retried").replacen("{}", &fail_count.to_string(), 1);
+                dl_retry_note = i18n::fill(
+                    i18n::t(lang, "notif_dl_retried"),
+                    &[&fail_count.to_string()],
+                );
             }
             policy::MediaRetryStep::Proceed => {
                 unreachable!("download failure path cannot proceed")
@@ -895,7 +945,6 @@ async fn prepare_entry_for_send(
     entry: &feed_rs::model::Entry,
     fr: &fetcher::FetchResult,
     opts: push::RenderOpts,
-    transport: &crate::media::MediaTransport,
     allow_trusted_private: bool,
     entry_id: &str,
     storage_notice_sent: &mut bool,
@@ -908,7 +957,6 @@ async fn prepare_entry_for_send(
         crate::media::prepare_entry_media(
             state,
             entry,
-            transport,
             meta,
             lang,
             &cfg.feed_url,
@@ -925,8 +973,10 @@ async fn prepare_entry_for_send(
             } else {
                 feed_title
             };
-            let msg =
-                i18n::t(lang, "notif_media_storage").replacen("{}", &push::escape_html(name), 1);
+            let msg = i18n::fill(
+                i18n::t(lang, "notif_media_storage"),
+                &[&push::escape_html(name)],
+            );
             notify_owner_html(bot, state, &cfg.chat_id, &msg).await;
         }
         return Ok(Err(policy::FlowAction::DeferContinue));
@@ -1232,8 +1282,13 @@ async fn process_feed(
     sub: db::SubRow,
     cfg: db::EffectiveConfig,
     stats: &PlatRoundStats,
+    proxy_breaker: &ProxyBreaker,
 ) -> anyhow::Result<FeedStatus> {
-    let transport = crate::media::MediaTransport::new(&state.config);
+    let proxy_routed = state.is_routed_via_proxy(&sub.feed_url);
+    if proxy_routed && proxy_breaker.is_open() {
+        debug!(feed = %sub.feed_url, "RSS proxy breaker open; deferring source to next cycle");
+        return Ok(FeedStatus::Skipped);
+    }
     let Some(owner) = resolve_feed_owner(state, &sub).await? else {
         return Ok(FeedStatus::Ok);
     };
@@ -1244,6 +1299,13 @@ async fn process_feed(
     } = owner;
 
     let result = fetch_feed_with_retry(state, &sub, &cfg, lang, allow_trusted_private).await;
+    if proxy_routed {
+        match &result {
+            Ok(_) => proxy_breaker.record_success(),
+            Err(FeedFetchError::Failed(e)) => proxy_breaker.record_failure(e),
+            Err(FeedFetchError::Deferred) => {}
+        }
+    }
     let mut feed_failed = false;
 
     match result {
@@ -1403,7 +1465,6 @@ async fn process_feed(
                     entry,
                     &fr,
                     opts,
-                    &transport,
                     allow_trusted_private,
                     &eid,
                     &mut storage_notice_sent,
@@ -1542,9 +1603,10 @@ async fn maybe_notify_platform_down(bot: &Client, state: &AppState, platform: &s
         .unwrap_or(platform);
 
     let delivered = notify_admins_html(bot, state, |lang| {
-        i18n::t(lang, "notif_platform_down")
-            .replacen("{}", label, 1)
-            .replacen("{}", &crate::push::escape_html(err_msg), 1)
+        i18n::fill(
+            i18n::t(lang, "notif_platform_down"),
+            &[label, &crate::push::escape_html(err_msg)],
+        )
     })
     .await;
     if !delivered {
@@ -1592,7 +1654,7 @@ async fn maybe_notify_platform_recovered(bot: &Client, state: &AppState, platfor
         .map(|p| p.label)
         .unwrap_or(platform);
     let delivered = notify_admins_html(bot, state, |lang| {
-        i18n::t(lang, "notif_platform_recovered").replacen("{}", label, 1)
+        i18n::fill(i18n::t(lang, "notif_platform_recovered"), &[label])
     })
     .await;
     if !delivered {
@@ -1614,19 +1676,16 @@ pub async fn register_outbox_retry_job(
     probe_bot: Client,
 ) -> anyhow::Result<()> {
     sched
-        .add(Job::new_async(
-            "0 0,5,10,15,20,25,30,35,40,45,50,55 * * * *",
-            move |_uuid, _l| {
-                let state = state.clone();
-                let bot = bot.clone();
-                let probe_bot = probe_bot.clone();
-                Box::pin(async move {
-                    if let Err(e) = run_outbox_retry(&state, &bot, &probe_bot).await {
-                        error!(error = %e, "outbox retry cycle failed");
-                    }
-                })
-            },
-        )?)
+        .add(Job::new_async(EVERY_5_MINUTES_CRON, move |_uuid, _l| {
+            let state = state.clone();
+            let bot = bot.clone();
+            let probe_bot = probe_bot.clone();
+            Box::pin(async move {
+                if let Err(e) = run_outbox_retry(&state, &bot, &probe_bot).await {
+                    error!(error = %e, "outbox retry cycle failed");
+                }
+            })
+        })?)
         .await?;
     Ok(())
 }
@@ -1692,9 +1751,10 @@ async fn disable_after_send_failures(
             } else {
                 ctx.feed_title
             };
-            let msg = i18n::t(ctx.lang, "notif_send_failed_disabled")
-                .replacen("{}", &push::escape_html(name), 1)
-                .replacen("{}", &failures.to_string(), 1);
+            let msg = i18n::fill(
+                i18n::t(ctx.lang, "notif_send_failed_disabled"),
+                &[&push::escape_html(name), &failures.to_string()],
+            );
             notify_owner_html(ctx.bot, state, &cfg.chat_id, &msg).await;
             warn!(
                 feed = %cfg.feed_url,
@@ -1790,10 +1850,14 @@ async fn maybe_notify_outbox_media_lost(
             return;
         }
     };
-    let mut msg = i18n::t(lang, "notif_outbox_media_expired")
-        .replacen("{}", &original.to_string(), 1)
-        .replacen("{}", &remaining.to_string(), 1)
-        .replacen("{}", &push::escape_html(&row.feed_title), 1);
+    let mut msg = i18n::fill(
+        i18n::t(lang, "notif_outbox_media_expired"),
+        &[
+            &original.to_string(),
+            &remaining.to_string(),
+            &push::escape_html(&row.feed_title),
+        ],
+    );
     let entry_link = extract_entry_link_from_json(&row.entry_json);
     push_line(
         &mut msg,

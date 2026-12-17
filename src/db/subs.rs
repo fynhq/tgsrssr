@@ -280,24 +280,8 @@ pub async fn get_effective_config(
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(chat_id)
         .bind(feed_url)
-        .fetch_optional(db)
+        .fetch_one(db)
         .await?;
-    let Some(row) = row else {
-        return Ok(EffectiveConfig {
-            chat_id: chat_id.to_string(),
-            feed_url: feed_url.to_string(),
-            interval_minutes: DEFAULT_INTERVAL_MINUTES,
-            content_mode: DEFAULT_CONTENT_MODE.to_string(),
-            source_display: DEFAULT_SOURCE_DISPLAY.to_string(),
-            caption_above_media: DEFAULT_CAPTION_ABOVE_MEDIA != 0,
-            link_preview: DEFAULT_LINK_PREVIEW != 0,
-            cp_overridden: false,
-            iv_overridden: false,
-            cm_overridden: false,
-            sd_overridden: false,
-            lp_overridden: false,
-        });
-    };
     Ok(EffectiveConfig {
         chat_id: row.get("chat_id"),
         feed_url: row.get("feed_url"),
@@ -401,27 +385,49 @@ pub async fn auto_disable_subscription(
     Ok(res.rows_affected() == 1)
 }
 
-const AUTO_DISABLED_DUE_PREDICATE: &str = r#"active = 0 AND auto_disabled = 1
-             AND disabled_at IS NOT NULL
-             AND (
-               ((disable_reason IS NULL OR disable_reason = 'fetch')
-                 AND (julianday('now') - julianday(disabled_at)) * 1440 >= ?1)
-               OR (disable_reason IN ('send', 'outbox_full') AND ?3 = 1
-                 AND (julianday('now') - julianday(disabled_at)) * 1440 >= ?2)
-             )"#;
+const AUTO_DISABLED_BASE_PREDICATE: &str =
+    "active = 0 AND auto_disabled = 1 AND disabled_at IS NOT NULL";
+const SEND_DISABLE_REASONS_SQL: &str = "('send', 'outbox_full')";
+
+fn cooldown_elapsed_sql(param: &str) -> String {
+    format!("(julianday('now') - julianday(disabled_at)) * 1440 >= {param}")
+}
+
+fn fetch_due_predicate(fetch_param: &str) -> String {
+    format!(
+        "((disable_reason IS NULL OR disable_reason = 'fetch') AND {})",
+        cooldown_elapsed_sql(fetch_param)
+    )
+}
+
+fn send_due_predicate(send_param: &str) -> String {
+    format!(
+        "disable_reason IN {SEND_DISABLE_REASONS_SQL} AND {}",
+        cooldown_elapsed_sql(send_param)
+    )
+}
+
+// Single source for the auto-heal due predicate; the two callers use numbered and positional params.
+fn auto_disabled_due_predicate(fetch_param: &str, send_param: &str, gate_param: &str) -> String {
+    format!(
+        "{AUTO_DISABLED_BASE_PREDICATE} AND ({} OR ({} AND {gate_param} = 1))",
+        fetch_due_predicate(fetch_param),
+        send_due_predicate(send_param),
+    )
+}
 
 pub async fn has_due_send_auto_disabled(
     db: &Db,
     send_cooldown_minutes: i64,
 ) -> anyhow::Result<bool> {
-    let found: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE active = 0 AND auto_disabled = 1 \
-         AND disabled_at IS NOT NULL AND disable_reason IN ('send', 'outbox_full') \
-         AND (julianday('now') - julianday(disabled_at)) * 1440 >= ?)",
-    )
-    .bind(send_cooldown_minutes)
-    .fetch_one(db)
-    .await?;
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE {AUTO_DISABLED_BASE_PREDICATE} AND {})",
+        send_due_predicate("?")
+    );
+    let found: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(send_cooldown_minutes)
+        .fetch_one(db)
+        .await?;
     Ok(found != 0)
 }
 
@@ -433,8 +439,10 @@ pub async fn reenable_due_auto_disabled(
 ) -> anyhow::Result<u64> {
     let mut tx = super::begin_write(db).await?;
     let send_heal: i64 = if allow_send_heal { 1 } else { 0 };
-    let select =
-        format!("SELECT chat_id, feed_url FROM subscriptions WHERE {AUTO_DISABLED_DUE_PREDICATE}");
+    let select = format!(
+        "SELECT chat_id, feed_url FROM subscriptions WHERE {}",
+        auto_disabled_due_predicate("?1", "?2", "?3")
+    );
     let due: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(select))
         .bind(fetch_cooldown_minutes)
         .bind(send_cooldown_minutes)
@@ -455,7 +463,8 @@ pub async fn reenable_due_auto_disabled(
     let update = format!(
         "UPDATE subscriptions
            SET active = 1, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL, error_count = 0, last_error = NULL
-           WHERE {AUTO_DISABLED_DUE_PREDICATE}"
+           WHERE {}",
+        auto_disabled_due_predicate("?1", "?2", "?3")
     );
     let res = sqlx::query(sqlx::AssertSqlSafe(update))
         .bind(fetch_cooldown_minutes)
@@ -477,16 +486,18 @@ pub async fn resume_all_subscriptions(db: &Db, chat_id: &str) -> anyhow::Result<
     .bind(chat_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM settings WHERE key LIKE ?")
-        .bind(format!(
-            "{}{}:%",
+    sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
+        .bind(setting_key::chat_prefix(
             setting_key::AUTO_DISABLE_NOTIFIED_PREFIX,
-            chat_id
+            chat_id,
         ))
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM settings WHERE key LIKE ?")
-        .bind(format!("{}{}:%", setting_key::SEND_FAIL_PREFIX, chat_id))
+    sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
+        .bind(setting_key::chat_prefix(
+            setting_key::SEND_FAIL_PREFIX,
+            chat_id,
+        ))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

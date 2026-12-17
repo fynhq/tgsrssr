@@ -398,21 +398,21 @@ async fn handle_sub(
         }
     }
     if normalized.is_empty() {
-        let key = if scheme_rejected {
-            "test_bad_url"
+        if scheme_rejected {
+            bot.send_message(msg.chat.id, i18n::t(lang, "test_bad_url"))
+                .await?;
         } else {
-            "sub_no_valid"
-        };
-        bot.send_message(msg.chat.id, i18n::t(lang, key)).await?;
+            bot.send_message(msg.chat.id, i18n::t(lang, "sub_no_valid"))
+                .await?;
+        }
         return Ok(());
     }
     if normalized.len() > crate::limits::MAX_URLS_PER_SUB {
         bot.send_message(
             msg.chat.id,
-            i18n::t(lang, "sub_too_many_urls").replacen(
-                "{}",
-                &crate::limits::MAX_URLS_PER_SUB.to_string(),
-                1,
+            i18n::fill(
+                i18n::t(lang, "sub_too_many_urls"),
+                &[&crate::limits::MAX_URLS_PER_SUB.to_string()],
             ),
         )
         .parse_mode(ParseMode::Html)
@@ -445,9 +445,10 @@ async fn handle_sub(
     {
         bot.send_message(
             msg.chat.id,
-            i18n::t(lang, "sub_limit_chat")
-                .replacen("{}", &chat_count.to_string(), 1)
-                .replacen("{}", &chat_cap.to_string(), 1),
+            i18n::fill(
+                i18n::t(lang, "sub_limit_chat"),
+                &[&chat_count.to_string(), &chat_cap.to_string()],
+            ),
         )
         .parse_mode(ParseMode::Html)
         .await?;
@@ -466,9 +467,10 @@ async fn handle_sub(
         {
             bot.send_message(
                 msg.chat.id,
-                i18n::t(lang, "sub_limit_user")
-                    .replacen("{}", &owned_urls.len().to_string(), 1)
-                    .replacen("{}", &user_cap.to_string(), 1),
+                i18n::fill(
+                    i18n::t(lang, "sub_limit_user"),
+                    &[&owned_urls.len().to_string(), &user_cap.to_string()],
+                ),
             )
             .parse_mode(ParseMode::Html)
             .await?;
@@ -489,9 +491,10 @@ async fn handle_sub(
             {
                 bot.send_message(
                     msg.chat.id,
-                    i18n::t(lang, "sub_limit_platform")
-                        .replacen("{}", &current_platform.to_string(), 1)
-                        .replacen("{}", &platform_cap.to_string(), 1),
+                    i18n::fill(
+                        i18n::t(lang, "sub_limit_platform"),
+                        &[&current_platform.to_string(), &platform_cap.to_string()],
+                    ),
                 )
                 .parse_mode(ParseMode::Html)
                 .await?;
@@ -509,10 +512,9 @@ async fn handle_sub(
         let existing = match db::get_subscription_by_url(&state.db, &chat_id, url_str).await {
             Ok(v) => v,
             Err(e) => {
-                results.push(i18n::t(lang, "sub_check_failed").replacen(
-                    "{}",
-                    &push::escape_html(&format!("{:#}", e)),
-                    1,
+                results.push(i18n::fill(
+                    i18n::t(lang, "sub_check_failed"),
+                    &[&push::escape_html(&format!("{:#}", e))],
                 ));
                 continue;
             }
@@ -557,10 +559,9 @@ async fn handle_sub(
             db::add_subscription_with_sent(&state.db, &chat_id, url_str, title.as_deref(), &ids)
                 .await
         {
-            results.push(i18n::t(lang, "sub_add_failed").replacen(
-                "{}",
-                &push::escape_html(&format!("{:#}", e)),
-                1,
+            results.push(i18n::fill(
+                i18n::t(lang, "sub_add_failed"),
+                &[&push::escape_html(&format!("{:#}", e))],
             ));
             continue;
         }
@@ -578,12 +579,6 @@ async fn handle_sub(
             push::escape_html(&display_title),
             suffix
         ));
-    }
-
-    if results.is_empty() {
-        bot.send_message(msg.chat.id, i18n::t(lang, "sub_no_valid"))
-            .await?;
-        return Ok(());
     }
 
     let chat = try_or_reply!(
@@ -690,7 +685,7 @@ async fn handle_test(
             Err(_) => {
                 bot.send_message(
                     msg.chat.id,
-                    i18n::t(lang, "test_bad_index").replacen("{}", &push::escape_html(s), 1),
+                    i18n::fill(i18n::t(lang, "test_bad_index"), &[&push::escape_html(s)]),
                 )
                 .parse_mode(ParseMode::Html)
                 .await?;
@@ -709,7 +704,7 @@ async fn handle_test(
     let progress_msg = bot
         .send_message(
             msg.chat.id,
-            i18n::t(lang, "test_fetching").replacen("{}", &feed_url, 1),
+            i18n::fill(i18n::t(lang, "test_fetching"), &[&feed_url]),
         )
         .link_preview_options(no_preview())
         .await?;
@@ -773,9 +768,10 @@ async fn handle_test(
                 bot,
                 msg.chat.id,
                 progress_id,
-                i18n::t(lang, "test_index_oob")
-                    .replacen("{}", &fr.entries.len().to_string(), 1)
-                    .replacen("{}", &entry_index.to_string(), 1),
+                i18n::fill(
+                    i18n::t(lang, "test_index_oob"),
+                    &[&fr.entries.len().to_string(), &entry_index.to_string()],
+                ),
             )
             .await;
             return Ok(());
@@ -831,9 +827,10 @@ async fn handle_test(
                 bot,
                 msg.chat.id,
                 progress_id,
-                i18n::t(lang, "test_index_oob")
-                    .replacen("{}", &fr.entries.len().to_string(), 1)
-                    .replacen("{}", &entry_index.to_string(), 1),
+                i18n::fill(
+                    i18n::t(lang, "test_index_oob"),
+                    &[&fr.entries.len().to_string(), &entry_index.to_string()],
+                ),
             )
             .await;
             return Ok(());
@@ -969,7 +966,7 @@ async fn handle_test(
                 bot,
                 msg.chat.id,
                 progress_id,
-                i18n::t(lang, "test_bad_chat").replacen("{}", &chat_id, 1),
+                i18n::fill(i18n::t(lang, "test_bad_chat"), &[&chat_id]),
             )
             .await;
             return Ok(());
@@ -977,7 +974,6 @@ async fn handle_test(
     };
 
     let media_started = std::time::Instant::now();
-    let transport = crate::media::MediaTransport::new(&state.config);
     let prepared = if opts.mode.skip_media() {
         tracing::info!("/test: skip_media=true, no media fetch");
         crate::media::PreparedMedia::empty()
@@ -985,7 +981,6 @@ async fn handle_test(
         crate::media::prepare_entry_media(
             state,
             entry,
-            &transport,
             meta,
             lang,
             &feed_url,
@@ -1149,7 +1144,7 @@ async fn handle_test(
                     .map(|w| w.text.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                text.push_str(&i18n::t(lang, "test_warnings").replacen("{}", &warnings, 1));
+                text.push_str(&i18n::fill(i18n::t(lang, "test_warnings"), &[&warnings]));
             }
             test_report(bot, msg.chat.id, progress_id, text).await;
         }
@@ -1311,22 +1306,22 @@ pub async fn handle_find(
 
     match db::find_sent_message(&state.db, &chat_id, message_id).await {
         Ok(Some(row)) => {
-            let mut text =
-                i18n::t(lang, "find_source").replacen("{}", &push::escape_html(&row.feed_url), 1);
+            let mut text = i18n::fill(
+                i18n::t(lang, "find_source"),
+                &[&push::escape_html(&row.feed_url)],
+            );
             if let Some(el) = &row.entry_link {
                 let href = push::escape_attr(el);
                 let label = push::escape_html(el);
                 text.push_str(&i18n::fill(i18n::t(lang, "find_entry"), &[&href, &label]));
             }
-            text.push_str(&i18n::t(lang, "find_entry_id").replacen(
-                "{}",
-                &push::escape_html(&row.entry_id),
-                1,
+            text.push_str(&i18n::fill(
+                i18n::t(lang, "find_entry_id"),
+                &[&push::escape_html(&row.entry_id)],
             ));
-            text.push_str(&i18n::t(lang, "find_sent_at").replacen(
-                "{}",
-                &push::escape_html(&row.created_at),
-                1,
+            text.push_str(&i18n::fill(
+                i18n::t(lang, "find_sent_at"),
+                &[&push::escape_html(&row.created_at)],
             ));
             bot.send_message(msg.chat.id, text)
                 .parse_mode(ParseMode::Html)
@@ -1479,7 +1474,7 @@ pub async fn handle_pending_op(
                         bot,
                         msg.chat.id,
                         prompt_msg_id,
-                        &i18n::t(lang, "rename_ok").replacen("{}", text, 1),
+                        &i18n::fill(i18n::t(lang, "rename_ok"), &[text]),
                     )
                     .await;
                     crate::ui::render_feed_page(
@@ -1522,7 +1517,7 @@ pub async fn handle_pending_op(
                     bot,
                     msg.chat.id,
                     prompt_msg_id,
-                    &i18n::t(lang, "cookie_empty").replacen("{}", label, 1),
+                    &i18n::fill(i18n::t(lang, "cookie_empty"), &[label]),
                 )
                 .await;
                 return Ok(());
@@ -1545,7 +1540,7 @@ pub async fn handle_pending_op(
                         bot,
                         msg.chat.id,
                         prompt_msg_id,
-                        &i18n::t(lang, "cookie_ok").replacen("{}", label, 1),
+                        &i18n::fill(i18n::t(lang, "cookie_ok"), &[label]),
                     )
                     .await;
                     crate::ui::render_cookies_panel(
@@ -1635,7 +1630,7 @@ pub async fn handle_pending_op(
                     let status = if keywords.is_empty() {
                         i18n::t(lang, "fkw_cleared").to_string()
                     } else {
-                        i18n::t(lang, "fkw_ok").replacen("{}", &keywords, 1)
+                        i18n::fill(i18n::t(lang, "fkw_ok"), &[&keywords])
                     };
                     retire_prompt(bot, msg.chat.id, prompt_msg_id, &status).await;
                     crate::ui::render_feed_filter(
@@ -1715,7 +1710,7 @@ async fn resolve_chat_id(
 
     anyhow::bail!(
         "{}",
-        i18n::t(lang, "resolve_not_found").replacen("{}", input, 1)
+        i18n::fill(i18n::t(lang, "resolve_not_found"), &[input])
     )
 }
 
@@ -1748,7 +1743,7 @@ async fn handle_loget(
     if !path.exists() {
         bot.send_message(
             msg.chat.id,
-            i18n::t(lang, "loget_not_exist").replacen("{}", date, 1),
+            i18n::fill(i18n::t(lang, "loget_not_exist"), &[date]),
         )
         .await?;
         return Ok(());
@@ -1777,7 +1772,7 @@ async fn handle_loget(
     if len == 0 {
         bot.send_message(
             msg.chat.id,
-            i18n::t(lang, "loget_empty").replacen("{}", date, 1),
+            i18n::fill(i18n::t(lang, "loget_empty"), &[date]),
         )
         .await?;
         return Ok(());
@@ -1786,7 +1781,10 @@ async fn handle_loget(
     if len > MAX_LOG_UPLOAD_BYTES {
         bot.send_message(
             msg.chat.id,
-            i18n::t(lang, "loget_too_large").replacen("{}", &(len / (1024 * 1024)).to_string(), 1),
+            i18n::fill(
+                i18n::t(lang, "loget_too_large"),
+                &[&(len / (1024 * 1024)).to_string()],
+            ),
         )
         .await?;
         return Ok(());

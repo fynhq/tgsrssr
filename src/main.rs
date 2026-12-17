@@ -620,7 +620,7 @@ async fn register_pending_ops_sweep_job(
     state: AppState,
     bot: Client,
 ) -> anyhow::Result<()> {
-    let expr = "0 */5 * * * *";
+    let expr = scheduler::EVERY_5_MINUTES_CRON;
     sched
         .add(Job::new_async(expr, move |_uuid, _l| {
             let state = state.clone();

@@ -11,7 +11,7 @@ pub async fn ensure_chat_config(db: &Db, chat_id: &str) -> anyhow::Result<()> {
 
 pub async fn get_chat_config(db: &Db, chat_id: &str) -> anyhow::Result<Option<ChatConfigRow>> {
     let row = sqlx::query_as::<_, ChatConfigRow>(
-        "SELECT chat_id, interval_minutes, content_mode, source_display, caption_above_media, link_preview FROM chat_configs WHERE chat_id = ?",
+        "SELECT interval_minutes, content_mode, source_display, caption_above_media, link_preview FROM chat_configs WHERE chat_id = ?",
     )
     .bind(chat_id)
     .fetch_optional(db)

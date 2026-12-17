@@ -136,7 +136,10 @@ pub(crate) async fn deliver_error_page(
     deliver(
         bot,
         target,
-        &i18n::t(lang, "error_page").replacen("{}", &crate::push::escape_html(err_display), 1),
+        &i18n::fill(
+            i18n::t(lang, "error_page"),
+            &[&crate::push::escape_html(err_display)],
+        ),
         Some(close_kb(lang)),
     )
     .await
@@ -196,7 +199,7 @@ pub(crate) async fn render_cookies_panel(
     for p in crate::platforms::PLATFORMS {
         if !p.needs_cookie {
             buttons.push(vec![InlineKeyboardButton::callback(
-                i18n::t(lang, "ck_no_config").replacen("{}", p.label, 1),
+                i18n::fill(i18n::t(lang, "ck_no_config"), &[p.label]),
                 wire::cookies(p.id),
             )]);
             continue;
@@ -269,7 +272,7 @@ pub(crate) async fn render_channel_list(
             &[&page_s, &pages_s, &count_s],
         )
     } else {
-        i18n::t(lang, "chlist_single").replacen("{}", &chats.len().to_string(), 1)
+        i18n::fill(i18n::t(lang, "chlist_single"), &[&chats.len().to_string()])
     };
     let sub_counts: Option<std::collections::HashMap<String, i64>> =
         match db::count_subscriptions_per_chat(&state.db).await {
@@ -422,7 +425,10 @@ pub(crate) async fn render_channel_page(
     ]);
     if paused_count > 0 {
         buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::t(lang, "chpage_resume_all").replacen("{}", &paused_count.to_string(), 1),
+            i18n::fill(
+                i18n::t(lang, "chpage_resume_all"),
+                &[&paused_count.to_string()],
+            ),
             wire::resume_all(chat_id, chlist_page, page),
         )]);
     }
@@ -502,10 +508,9 @@ pub(crate) async fn render_feed_page(
     if sub.title_overridden == 1 {
         if let Some(orig) = &sub.original_title {
             let orig = crate::htmltext::truncate_text(orig, 200);
-            text.push_str(&i18n::t(lang, "feed_orig_name").replacen(
-                "{}",
-                &crate::push::escape_html(&orig),
-                1,
+            text.push_str(&i18n::fill(
+                i18n::t(lang, "feed_orig_name"),
+                &[&crate::push::escape_html(&orig)],
             ));
         }
     }
@@ -559,10 +564,9 @@ pub(crate) async fn render_feed_page(
 
     if let Some(c) = &cfg {
         buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::t(lang, "feed_interval").replacen(
-                "{}",
-                &fmt_interval(lang, c.interval_minutes),
-                1,
+            i18n::fill(
+                i18n::t(lang, "feed_interval"),
+                &[&fmt_interval(lang, c.interval_minutes)],
             ),
             wire::source_action(
                 wire::CallbackOp::SourceIntervalPage,
@@ -572,7 +576,10 @@ pub(crate) async fn render_feed_page(
             ),
         )]);
         buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::t(lang, "feed_mode").replacen("{}", fmt_content_mode(lang, &c.content_mode), 1),
+            i18n::fill(
+                i18n::t(lang, "feed_mode"),
+                &[fmt_content_mode(lang, &c.content_mode)],
+            ),
             wire::source_action(
                 wire::CallbackOp::SourceModePage,
                 sub_id,
@@ -581,10 +588,9 @@ pub(crate) async fn render_feed_page(
             ),
         )]);
         buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::t(lang, "feed_source").replacen(
-                "{}",
-                fmt_source_display(lang, &c.source_display),
-                1,
+            i18n::fill(
+                i18n::t(lang, "feed_source"),
+                &[fmt_source_display(lang, &c.source_display)],
             ),
             wire::source_action(
                 wire::CallbackOp::SourceSourcePage,
@@ -594,14 +600,13 @@ pub(crate) async fn render_feed_page(
             ),
         )]);
         buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::t(lang, "settings_caption").replacen(
-                "{}",
-                if c.caption_above_media {
+            i18n::fill(
+                i18n::t(lang, "settings_caption"),
+                &[if c.caption_above_media {
                     i18n::t(lang, "on")
                 } else {
                     i18n::t(lang, "off")
-                },
-                1,
+                }],
             ),
             wire::source_action(
                 wire::CallbackOp::SourceCaption,
@@ -611,14 +616,13 @@ pub(crate) async fn render_feed_page(
             ),
         )]);
         buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::t(lang, "settings_lp").replacen(
-                "{}",
-                if c.link_preview {
+            i18n::fill(
+                i18n::t(lang, "settings_lp"),
+                &[if c.link_preview {
                     i18n::t(lang, "on")
                 } else {
                     i18n::t(lang, "off")
-                },
-                1,
+                }],
             ),
             wire::source_action(
                 wire::CallbackOp::SourceLinkPreview,
@@ -673,7 +677,7 @@ pub(crate) fn fmt_interval(lang: Lang, min: i64) -> String {
         180 => i18n::t(lang, "3h").to_string(),
         360 => i18n::t(lang, "6h").to_string(),
         720 => i18n::t(lang, "12h").to_string(),
-        m => i18n::t(lang, "n_min").replacen("{}", &m.to_string(), 1),
+        m => i18n::fill(i18n::t(lang, "n_min"), &[&m.to_string()]),
     }
 }
 

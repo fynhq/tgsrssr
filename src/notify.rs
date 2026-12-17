@@ -181,17 +181,22 @@ pub(crate) async fn notify_oversized_video(
     let size_part = ov
         .size
         .map(|s| {
-            i18n::t(lang, "notif_video_size").replacen("{}", &(s / (1024 * 1024)).to_string(), 1)
+            i18n::fill(
+                i18n::t(lang, "notif_video_size"),
+                &[&(s / (1024 * 1024)).to_string()],
+            )
         })
         .unwrap_or_default();
     let mut msg = if delivered_as_text {
-        i18n::t(lang, "notif_video_oversized")
-            .replacen("{}", &size_part, 1)
-            .replacen("{}", &push::escape_html(chat_title), 1)
+        i18n::fill(
+            i18n::t(lang, "notif_video_oversized"),
+            &[&size_part, &push::escape_html(chat_title)],
+        )
     } else {
-        i18n::t(lang, "notif_video_oversized_no_text")
-            .replacen("{}", &size_part, 1)
-            .replacen("{}", &push::escape_html(chat_title), 1)
+        i18n::fill(
+            i18n::t(lang, "notif_video_oversized_no_text"),
+            &[&size_part, &push::escape_html(chat_title)],
+        )
     };
     if let Some(tg) = delivered_tg_link {
         push_line(&mut msg, lang, "label_message", tg);
@@ -238,9 +243,10 @@ pub(crate) async fn notify_download_failed(
     entry_link: &str,
 ) {
     let Some(owner) = owner_id else { return };
-    let mut msg = i18n::t(lang, "notif_dl_failed")
-        .replacen("{}", header_note, 1)
-        .replacen("{}", &push::escape_html(feed_title), 1);
+    let mut msg = i18n::fill(
+        i18n::t(lang, "notif_dl_failed"),
+        &[header_note, &push::escape_html(feed_title)],
+    );
     for w in warnings {
         msg.push('\n');
         msg.push_str(&push::escape_html(w));

@@ -54,19 +54,18 @@ pub(super) async fn render_settings_page(
             wire::config_page(CallbackOp::ConfigSource, chat_id, ch_page, chlist_page),
         )],
         vec![InlineKeyboardButton::callback(
-            i18n::t(lang, "settings_caption").replacen(
-                "{}",
-                if cfg.caption_above_media != 0 {
+            i18n::fill(
+                i18n::t(lang, "settings_caption"),
+                &[if cfg.caption_above_media != 0 {
                     i18n::t(lang, "on")
                 } else {
                     i18n::t(lang, "off")
-                },
-                1,
+                }],
             ),
             wire::config_page(CallbackOp::ConfigCaption, chat_id, ch_page, chlist_page),
         )],
         vec![InlineKeyboardButton::callback(
-            i18n::t(lang, "settings_lp").replacen("{}", lp_label, 1),
+            i18n::fill(i18n::t(lang, "settings_lp"), &[lp_label]),
             wire::config_page(CallbackOp::ConfigLinkPreview, chat_id, ch_page, chlist_page),
         )],
         back_close_row(lang, "back", wire::channel(chat_id, ch_page, chlist_page)),
@@ -153,10 +152,9 @@ pub(super) async fn render_settings_interval(
 ) -> ResponseResult<()> {
     let cfg = load_chat_config(&state.db, chat_id).await;
     let spec = OptionPageSpec {
-        title: i18n::t(lang, "interval_title").replacen(
-            "{}",
-            &fmt_interval(lang, cfg.interval_minutes),
-            1,
+        title: i18n::fill(
+            i18n::t(lang, "interval_title"),
+            &[&fmt_interval(lang, cfg.interval_minutes)],
         ),
         rows: vec![
             vec![
@@ -194,10 +192,9 @@ pub(super) async fn render_settings_mode(
 ) -> ResponseResult<()> {
     let cfg = load_chat_config(&state.db, chat_id).await;
     let spec = OptionPageSpec {
-        title: i18n::t(lang, "mode_title").replacen(
-            "{}",
-            fmt_content_mode(lang, &cfg.content_mode),
-            1,
+        title: i18n::fill(
+            i18n::t(lang, "mode_title"),
+            &[fmt_content_mode(lang, &cfg.content_mode)],
         ),
         rows: vec![
             vec![(i18n::t(lang, "mode_title_link"), "title_link".into())],
@@ -231,10 +228,9 @@ pub(super) async fn render_settings_source(
 ) -> ResponseResult<()> {
     let cfg = load_chat_config(&state.db, chat_id).await;
     let spec = OptionPageSpec {
-        title: i18n::t(lang, "source_title").replacen(
-            "{}",
-            fmt_source_display(lang, &cfg.source_display),
-            1,
+        title: i18n::fill(
+            i18n::t(lang, "source_title"),
+            &[fmt_source_display(lang, &cfg.source_display)],
         ),
         rows: vec![
             vec![(i18n::t(lang, "src_title"), "source".into())],

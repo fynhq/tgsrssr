@@ -56,6 +56,15 @@ pub(super) enum PlatformRound {
     Mixed,
 }
 
+// Connection-level failures that suggest the proxy path itself is down (HTTP status errors excluded).
+pub(super) fn is_proxy_transport_failure(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|re| re.is_connect() || re.is_timeout())
+    })
+}
+
 #[derive(Debug, Default)]
 struct PlatformAccum {
     samples: HashMap<i64, bool>,
@@ -193,6 +202,19 @@ mod tests {
 
     fn ids(list: &[i64]) -> HashSet<i64> {
         list.iter().copied().collect()
+    }
+
+    #[test]
+    fn proxy_transport_failure_ignores_non_connection_errors() {
+        assert!(!is_proxy_transport_failure(&anyhow::anyhow!(
+            "HTTP 500 for https://example.com/feed"
+        )));
+        assert!(!is_proxy_transport_failure(&anyhow::anyhow!(
+            "X GraphQL error: rate limited"
+        )));
+        assert!(!is_proxy_transport_failure(&anyhow::Error::new(
+            vaegram::Error::Timeout
+        )));
     }
 
     #[test]

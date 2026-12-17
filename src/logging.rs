@@ -3,11 +3,12 @@ use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 const LOG_BUFFER_LINES: usize = 4096;
+pub const LOG_FILE_PREFIX: &str = "rss-bot.log";
 
 pub fn init_logging(log_dir: &Path) -> anyhow::Result<WorkerGuard> {
     std::fs::create_dir_all(log_dir)?;
 
-    let file_appender = tracing_appender::rolling::daily(log_dir, "rss-bot.log");
+    let file_appender = tracing_appender::rolling::daily(log_dir, LOG_FILE_PREFIX);
     let (non_blocking, guard) = NonBlockingBuilder::default()
         .buffered_lines_limit(LOG_BUFFER_LINES)
         .finish(file_appender);

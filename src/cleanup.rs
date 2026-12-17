@@ -269,7 +269,10 @@ pub async fn cleanup_logs(config: &Config) -> anyhow::Result<u64> {
         if meta.is_file() {
             // Only known filenames under LOG_DIR may be touched; never delete arbitrary files (a misconfigured path could erase the DB or backups).
             let name = entry.file_name();
-            if !name.to_string_lossy().starts_with("rss-bot.log") {
+            if !name
+                .to_string_lossy()
+                .starts_with(crate::logging::LOG_FILE_PREFIX)
+            {
                 continue;
             }
             if let Ok(modified) = meta.modified() {

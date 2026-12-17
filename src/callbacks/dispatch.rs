@@ -273,7 +273,7 @@ pub(super) async fn config(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                     Ok(n) => {
                         info!(chat_id = %cid, count = n, "resume-all: subscriptions re-enabled");
                         bot.answer_callback_query(qid)
-                            .text(i18n::t(lang, "resumeall_ok").replacen("{}", &n.to_string(), 1))
+                            .text(i18n::fill(i18n::t(lang, "resumeall_ok"), &[&n.to_string()]))
                             .await
                             .ok();
                         render_channel_page(
@@ -455,10 +455,9 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                     if let Some(chat) = chat {
                         let user_id = q.from_user.id;
                         bot.answer_callback_query(qid).await.ok();
-                        let prompt_text = i18n::t(lang, "rename_prompt").replacen(
-                            "{}",
-                            sub.feed_title.as_deref().unwrap_or(&sub.feed_url),
-                            1,
+                        let prompt_text = i18n::fill(
+                            i18n::t(lang, "rename_prompt"),
+                            &[sub.feed_title.as_deref().unwrap_or(&sub.feed_url)],
                         );
                         start_pending_op(
                             bot,
@@ -686,7 +685,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                         } else {
                             format!("<code>{}</code>", crate::push::escape_html(&fc.keywords))
                         };
-                        let prompt_text = i18n::t(lang, "fkw_prompt").replacen("{}", &current, 1);
+                        let prompt_text = i18n::fill(i18n::t(lang, "fkw_prompt"), &[&current]);
                         start_pending_op(
                             bot,
                             state,

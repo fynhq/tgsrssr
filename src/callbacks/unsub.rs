@@ -117,7 +117,10 @@ pub(super) async fn render_unsub_panel(
             &[&page_s, &pages_s, &count_s],
         )
     } else {
-        i18n::t(lang, "unsub_panel_single").replacen("{}", &subs.len().to_string(), 1)
+        i18n::fill(
+            i18n::t(lang, "unsub_panel_single"),
+            &[&subs.len().to_string()],
+        )
     };
 
     let mut buttons: Vec<Vec<InlineKeyboardButton>> = Vec::new();
@@ -233,6 +236,10 @@ pub(super) async fn handle_unsub_all_callback(
     lang: Lang,
 ) -> ResponseResult<()> {
     let qid = q.id;
+    let Some((panel_chat, panel_mid)) = callback_message_location(q) else {
+        bot.answer_callback_query(qid).await.ok();
+        return Ok(());
+    };
 
     let subs = match db::get_subscriptions(&state.db, chat_id).await {
         Ok(s) => s,
@@ -257,9 +264,7 @@ pub(super) async fn handle_unsub_all_callback(
         return Ok(());
     }
 
-    let key = callback_message_location(q)
-        .map(|(chat, mid)| (chat.id, mid))
-        .unwrap_or((0, 0));
+    let key = (panel_chat.id, panel_mid);
     let duplicate = {
         let mut inflight = state
             .unsuball_inflight
@@ -276,25 +281,18 @@ pub(super) async fn handle_unsub_all_callback(
     }
     let _inflight_guard = UnsubAllGuard { state, key };
 
-    if let Some((chat, mid)) = callback_message_location(q) {
-        if let Err(e) = bot
-            .edit_message_text(chat.id, mid, i18n::t(lang, "unsuball_processing"))
-            .await
-        {
-            warn!(chat_id = %chat.id, error = %e, "unsuball: processing edit failed; continuing with deletion");
-        }
+    if let Err(e) = bot
+        .edit_message_text(
+            panel_chat.id,
+            panel_mid,
+            i18n::t(lang, "unsuball_processing"),
+        )
+        .await
+    {
+        warn!(chat_id = %panel_chat.id, error = %e, "unsuball: processing edit failed; continuing with deletion");
     }
 
-    let target_chat = match callback_message_location(q).map(|(chat, _)| chat.id) {
-        Some(t) => t,
-        None => {
-            bot.answer_callback_query(qid)
-                .text(i18n::t(lang, "unsuball_no_target"))
-                .await
-                .ok();
-            return Ok(());
-        }
-    };
+    let target_chat = panel_chat.id;
     let chat = db::get_chat(&state.db, chat_id).await.ok().flatten();
     let title = chat_display_title(chat.as_ref().and_then(|c| c.title.as_deref()), chat_id);
 
@@ -358,33 +356,27 @@ pub(super) async fn handle_unsub_all_callback(
         warn!(chat_id = chat_id, error = %e, "failed to send unsubscribe-all notice (deletion already committed)");
     }
 
-    if let Some((chat, mid)) = callback_message_location(q) {
-        let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
-            i18n::t(lang, "unsuball_view"),
-            wire::channel(chat_id, ch_page, chlist_page),
-        )]]);
-        if let Err(e) = bot
-            .edit_message_text(chat.id, mid, i18n::t(lang, "closed"))
-            .reply_markup(kb.clone())
+    let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        i18n::t(lang, "unsuball_view"),
+        wire::channel(chat_id, ch_page, chlist_page),
+    )]]);
+    if let Err(e) = bot
+        .edit_message_text(panel_chat.id, panel_mid, i18n::t(lang, "closed"))
+        .reply_markup(kb.clone())
+        .await
+    {
+        if let Err(send_err) = bot
+            .send_message(panel_chat.id, i18n::t(lang, "closed"))
+            .reply_markup(kb)
             .await
         {
-            if let Err(send_err) = bot
-                .send_message(chat.id, i18n::t(lang, "closed"))
-                .reply_markup(kb)
-                .await
-            {
-                warn!(
-                    chat_id = chat_id,
-                    edit_error = %e,
-                    send_error = %send_err,
-                    "failed to retire the unsubscribe-all panel (both edit and fallback send failed)"
-                );
-            }
+            warn!(
+                chat_id = chat_id,
+                edit_error = %e,
+                send_error = %send_err,
+                "failed to retire the unsubscribe-all panel (both edit and fallback send failed)"
+            );
         }
-    } else {
-        bot.answer_callback_query(qid)
-            .text(i18n::t(lang, "unsuball_toast").replacen("{}", &count.to_string(), 1))
-            .await?;
     }
 
     Ok(())

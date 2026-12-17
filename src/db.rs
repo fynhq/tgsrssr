@@ -63,6 +63,9 @@ pub mod setting_key {
     pub const SEND_FAIL_PREFIX: &str = "send_fail:";
     pub const MIGRATION_TELEGRAM_ENTRY_IDS_V1: &str = "migration:telegram_entry_ids_v1";
 
+    pub fn chat_prefix(prefix: &str, chat_id: &str) -> String {
+        format!("{prefix}{chat_id}:")
+    }
     pub fn cookie(platform: &str) -> String {
         format!("{}{}", COOKIE_PREFIX, platform)
     }
@@ -91,16 +94,20 @@ pub mod setting_key {
         format!("{}{}", media_dl_fail_prefix(chat_id, feed_url), entry_id)
     }
     pub fn auto_disable_notified(chat_id: &str, feed_url: &str) -> String {
-        format!("{}{}:{}", AUTO_DISABLE_NOTIFIED_PREFIX, chat_id, feed_url)
+        format!(
+            "{}{}",
+            chat_prefix(AUTO_DISABLE_NOTIFIED_PREFIX, chat_id),
+            feed_url
+        )
     }
     pub fn stale_zero(chat_id: &str, feed_url: &str) -> String {
-        format!("{}{}:{}", STALE_ZERO_PREFIX, chat_id, feed_url)
+        format!("{}{}", chat_prefix(STALE_ZERO_PREFIX, chat_id), feed_url)
     }
     pub fn outbox_media_lost(outbox_id: i64) -> String {
         format!("{}{}", OUTBOX_MEDIA_LOST_PREFIX, outbox_id)
     }
     pub fn send_fail(chat_id: &str, feed_url: &str) -> String {
-        format!("{}{}:{}", SEND_FAIL_PREFIX, chat_id, feed_url)
+        format!("{}{}", chat_prefix(SEND_FAIL_PREFIX, chat_id), feed_url)
     }
 }
 

@@ -80,21 +80,20 @@ pub(super) async fn fetch_command_feed_unchecked(
 pub(super) fn sub_error_text(lang: Lang, err: CommandFetchError) -> String {
     match err {
         CommandFetchError::PlatformClosed(label) => {
-            i18n::t(lang, "sub_platform_closed").replacen("{}", label, 1)
+            i18n::fill(i18n::t(lang, "sub_platform_closed"), &[label])
         }
         CommandFetchError::SelfSource => i18n::t(lang, "sub_self_channel").to_string(),
-        CommandFetchError::CheckFailed(e) => i18n::t(lang, "sub_check_failed").replacen(
-            "{}",
-            &crate::htmltext::escape_html(&format!("{:#}", e)),
-            1,
+        CommandFetchError::CheckFailed(e) => i18n::fill(
+            i18n::t(lang, "sub_check_failed"),
+            &[&crate::htmltext::escape_html(&format!("{:#}", e))],
         ),
-        CommandFetchError::Busy => {
-            i18n::t(lang, "sub_fetch_failed").replacen("{}", i18n::t(lang, "platform_busy"), 1)
-        }
-        CommandFetchError::FetchFailed(e) => i18n::t(lang, "sub_fetch_failed").replacen(
-            "{}",
-            &crate::htmltext::escape_html(&format!("{:#}", e)),
-            1,
+        CommandFetchError::Busy => i18n::fill(
+            i18n::t(lang, "sub_fetch_failed"),
+            &[i18n::t(lang, "platform_busy")],
+        ),
+        CommandFetchError::FetchFailed(e) => i18n::fill(
+            i18n::t(lang, "sub_fetch_failed"),
+            &[&crate::htmltext::escape_html(&format!("{:#}", e))],
         ),
     }
 }
@@ -102,13 +101,12 @@ pub(super) fn sub_error_text(lang: Lang, err: CommandFetchError) -> String {
 pub(super) fn test_error_text(lang: Lang, err: CommandFetchError) -> String {
     match err {
         CommandFetchError::PlatformClosed(label) => {
-            i18n::t(lang, "sub_platform_closed").replacen("{}", label, 1)
+            i18n::fill(i18n::t(lang, "sub_platform_closed"), &[label])
         }
         CommandFetchError::SelfSource => i18n::t(lang, "sub_self_channel").to_string(),
-        CommandFetchError::CheckFailed(e) => i18n::t(lang, "sub_check_failed").replacen(
-            "{}",
-            &crate::htmltext::escape_html(&format!("{:#}", e)),
-            1,
+        CommandFetchError::CheckFailed(e) => i18n::fill(
+            i18n::t(lang, "sub_check_failed"),
+            &[&crate::htmltext::escape_html(&format!("{:#}", e))],
         ),
         CommandFetchError::Busy => i18n::t(lang, "platform_busy").to_string(),
         CommandFetchError::FetchFailed(e) => {

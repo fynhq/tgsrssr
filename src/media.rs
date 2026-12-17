@@ -7,11 +7,9 @@ use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
-use crate::config::Config;
 use crate::fetcher;
 use crate::fetcher::{RE_IMG as RE_IMG_TAG, RE_VIDEO_BLOCK};
 use crate::state::AppState;
-
 static RE_SOURCE_SRC: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r#"<source\b[^>]*?src\s*=\s*["']([^"']+)["']"#).unwrap());
 static RE_VIDEO_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -207,19 +205,6 @@ impl Drop for MediaReservation<'_> {
 }
 
 const STORAGE_SUFFIX: &str = ".tgsr";
-
-#[derive(Debug, Clone, Copy)]
-pub struct MediaTransport;
-
-impl MediaTransport {
-    pub fn new(_cfg: &Config) -> Self {
-        Self
-    }
-
-    pub fn max_download_bytes(&self) -> u64 {
-        MAX_VIDEO_FILE_BYTES
-    }
-}
 
 impl MediaKind {
     fn from_mime_or_ext(mime: &str, url: &str) -> Self {
@@ -805,7 +790,6 @@ async fn download_cover_fallback(
 pub async fn prepare_entry_media(
     state: &AppState,
     entry: &Entry,
-    transport: &MediaTransport,
     meta: Option<&crate::entrymeta::EntryMeta>,
     lang: crate::i18n::Lang,
     feed_url: &str,
@@ -831,9 +815,7 @@ pub async fn prepare_entry_media(
         }
     };
 
-    let base_cap = transport
-        .max_download_bytes()
-        .min(state.config.max_media_download_mb * 1024 * 1024);
+    let base_cap = MAX_VIDEO_FILE_BYTES.min(state.config.max_media_download_mb * 1024 * 1024);
     let mut entry_bytes: u64 = 0;
     for (raw_url, kind, mime, is_retweet, owner_mid) in candidates {
         if single_media && single_mode_skips(&kind, &mime, &raw_url) {

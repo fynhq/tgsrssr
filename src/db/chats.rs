@@ -37,8 +37,11 @@ pub async fn upsert_chat(
     .bind(added_by)
     .execute(db)
     .await?;
-    sqlx::query("DELETE FROM settings WHERE key LIKE ?")
-        .bind(format!("{}{}:%", setting_key::SEND_FAIL_PREFIX, chat_id))
+    sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
+        .bind(setting_key::chat_prefix(
+            setting_key::SEND_FAIL_PREFIX,
+            chat_id,
+        ))
         .execute(db)
         .await?;
     Ok(())
@@ -54,8 +57,8 @@ pub(super) async fn cleanup_chat_settings_keys(
         setting_key::STALE_ZERO_PREFIX,
         setting_key::SEND_FAIL_PREFIX,
     ] {
-        sqlx::query("DELETE FROM settings WHERE key LIKE ?")
-            .bind(format!("{}{}:%", prefix, chat_id))
+        sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
+            .bind(setting_key::chat_prefix(prefix, chat_id))
             .execute(&mut *conn)
             .await?;
     }
