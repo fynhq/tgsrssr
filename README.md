@@ -17,7 +17,7 @@ Example channels: [People's Daily](https://t.me/peoplesdailyzh) (Weibo), [Elon M
 - **Rich media pipeline**: mixed photo/video albums, GIF/document handling, oversized media → documents, file_id dedup, streaming downloads.
 - **Rich-message enhancement**: text over the single-message limit (about 4,094 visible chars), media posts over 1,024 characters, or more than 10 photos/videos (including image documents) are combined into one rich message, falling back to the split/album path on failure. Requires Android/iOS 12.8+, Desktop 6.9.2+, macOS 12.9+, and Web K builds from 2026-07-03 or later; older clients show an unsupported message.
 - **Multi-user + admin tiers**: one admin + whitelist; channel ownership by inviter; shared platform cookies.
-- **Lightweight deployment**: single Rust binary + SQLite, one-command Docker startup; about 35 MB resident memory and near-zero CPU; 10 UI languages: English, 中文, Русский, Español, 日本語, 한국어, Français, Português, Deutsch, العربية.
+- **Lightweight deployment**: single Rust binary + SQLite, one-command Docker startup; about 35 MB resident memory and near-zero CPU.
 
 ## Quick Start
 

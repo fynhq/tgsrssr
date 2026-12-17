@@ -17,7 +17,7 @@ Canaux d’exemple : [People's Daily](https://t.me/peoplesdailyzh) (Weibo), [Elo
 - **Pipeline multimédia enrichi** : albums mixtes photo/vidéo, gestion des GIF/documents, médias surdimensionnés → documents, dédoublonnage par file_id, téléchargements en flux.
 - **Amélioration des messages enrichis** : les textes dépassant la limite d’un seul message (environ 4 094 caractères visibles), les publications avec média de plus de 1 024 caractères, ou plus de 10 photos/vidéos (y compris les documents image) sont regroupés en un seul message enrichi, avec repli sur le découpage/album en cas d’échec. Nécessite Android/iOS 12.8+, Desktop 6.9.2+, macOS 12.9+ et les builds Web K du 2026-07-03 ou plus récents ; les clients plus anciens affichent un message d’incompatibilité.
 - **Multi-utilisateurs + niveaux d’administration** : un administrateur + une liste blanche ; la propriété d’un canal revient à son inviteur ; cookies de plateforme partagés.
-- **Déploiement léger** : un seul binaire Rust + SQLite, démarrage Docker en une commande ; environ 35 MB de mémoire résidente et un CPU quasi nul ; 10 langues d’interface : English, 中文, Русский, Español, 日本語, 한국어, Français, Português, Deutsch, العربية.
+- **Déploiement léger** : un seul binaire Rust + SQLite, démarrage Docker en une commande ; environ 35 MB de mémoire résidente et un CPU quasi nul.
 
 ## Démarrage rapide
 
