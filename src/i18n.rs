@@ -74,7 +74,7 @@ impl Lang {
     }
 
     pub fn setting_key(user_id: i64) -> String {
-        format!("lang:{user_id}")
+        crate::db::setting_key::lang(user_id)
     }
 
     pub fn label_key(self) -> String {

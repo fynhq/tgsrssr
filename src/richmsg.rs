@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use vaegram::raw::{base, functions, types};
-use vaegram::types::{InputRichMessage, Message, Upload};
+use vaegram::types::{Message, Upload};
 use vaegram::Client;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,31 +314,28 @@ pub async fn send_rich_message(
             "empty rich message"
         )));
     }
-    if media.is_empty() {
-        let sent = bot
-            .send_rich_message(chat_id, InputRichMessage::html(html))
-            .await
-            .map_err(|e| RichSendError::send(anyhow::Error::new(e)))?;
-        return Ok(sent);
-    }
-
     let peer = bot
         .resolve_peer(chat_id)
         .await
         .map_err(|e| RichSendError::prepare(anyhow::Error::new(e)))?;
-    let mut files = Vec::with_capacity(media.len());
-    for item in &media {
-        files.push(
-            build_rich_file(bot, &peer, item)
-                .await
-                .map_err(RichSendError::prepare)?,
-        );
-    }
+    let files = if media.is_empty() {
+        None
+    } else {
+        let mut files = Vec::with_capacity(media.len());
+        for item in &media {
+            files.push(
+                build_rich_file(bot, &peer, item)
+                    .await
+                    .map_err(RichSendError::prepare)?,
+            );
+        }
+        Some(files)
+    };
     let rich = types::InputRichMessageHTML {
         rtl: false,
         noautolink: false,
         html,
-        files: Some(files),
+        files,
     };
     let request = functions::messages::SendMessage {
         no_webpage: false,
@@ -377,6 +374,17 @@ pub async fn send_rich_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_stage_failure_is_never_ambiguous() {
+        assert!(
+            !RichSendError::prepare(anyhow::Error::new(vaegram::Error::Timeout))
+                .is_ambiguous_failure()
+        );
+        assert!(
+            RichSendError::send(anyhow::Error::new(vaegram::Error::Timeout)).is_ambiguous_failure()
+        );
+    }
 
     #[test]
     fn only_rich_message_unsupported_triggers_the_cooldown() {

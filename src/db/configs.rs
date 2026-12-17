@@ -1,9 +1,10 @@
 use super::*;
 
 pub async fn ensure_chat_config(db: &Db, chat_id: &str) -> anyhow::Result<()> {
-    // New channels default to 30 minutes; the immutable DDL default is 10, so every insert path must pass 30 explicitly.
-    sqlx::query("INSERT OR IGNORE INTO chat_configs (chat_id, interval_minutes) VALUES (?, 30)")
+    // New channels default to 30 minutes; the immutable DDL default is 10, so every insert path must pass the code default explicitly.
+    sqlx::query("INSERT OR IGNORE INTO chat_configs (chat_id, interval_minutes) VALUES (?, ?)")
         .bind(chat_id)
+        .bind(DEFAULT_INTERVAL_MINUTES)
         .execute(db)
         .await?;
     Ok(())
@@ -21,15 +22,8 @@ pub async fn get_chat_config(db: &Db, chat_id: &str) -> anyhow::Result<Option<Ch
 
 fn validate_config_value(field: &str, value: &str) -> anyhow::Result<()> {
     let allowed: &[&str] = match field {
-        "content_mode" => &[
-            "title_link",
-            "title_summary",
-            "title_content",
-            "title_only",
-            "content_only",
-            "media_only",
-        ],
-        "source_display" => &["source", "author", "none"],
+        "content_mode" => &crate::push::ContentMode::CANONICAL,
+        "source_display" => &crate::push::SourceDisplay::CANONICAL,
         _ => return Ok(()),
     };
     if !allowed.contains(&value) {

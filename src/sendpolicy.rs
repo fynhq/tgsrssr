@@ -49,11 +49,6 @@ fn io_class(io: &std::io::Error) -> SendFailureClass {
     }
 }
 
-fn is_file_id_argument(what: &str) -> bool {
-    let lower = what.to_ascii_lowercase();
-    lower.contains("file id") || lower.contains("stored photo") || lower.contains("stored document")
-}
-
 fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
     use SendFailureClass::*;
     match e {
@@ -97,13 +92,7 @@ fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
         | Error::Deserialize(_)
         | Error::Security(_)
         | Error::BadMessage(_) => Ambiguous,
-        Error::InvalidArgument(what) => {
-            if is_file_id_argument(what) {
-                FileId
-            } else {
-                Fatal
-            }
-        }
+        Error::InvalidArgument(_) => Fatal,
         Error::Other(inner) => match inner.downcast_ref::<std::io::Error>() {
             Some(io) => io_class(io),
             None => Fatal,
@@ -178,16 +167,9 @@ impl SendRetryPolicy {
     };
     pub const RICH_OP: Self = Self {
         flood: true,
-        transient: false,
+        transient: true,
         file_id: true,
         thumbnail: true,
-        html_fallback: false,
-    };
-    pub const TRANSIENT_ONLY: Self = Self {
-        flood: false,
-        transient: true,
-        file_id: false,
-        thumbnail: false,
         html_fallback: false,
     };
     pub const FLOOD_ONLY: Self = Self {
@@ -199,7 +181,7 @@ impl SendRetryPolicy {
     };
     pub const TEXT: Self = Self {
         flood: true,
-        transient: false,
+        transient: true,
         file_id: false,
         thumbnail: false,
         html_fallback: true,
@@ -381,7 +363,7 @@ mod tests {
             (io_err(std::io::ErrorKind::NotFound), Fatal),
             (
                 anyhow::Error::new(Error::InvalidArgument("file id is empty")),
-                FileId,
+                Fatal,
             ),
             (
                 anyhow::Error::new(Error::InvalidArgument("too many items")),
@@ -449,7 +431,7 @@ mod tests {
         assert_eq!(flood.next_action(&flood_err), SendRetryAction::GiveUp);
 
         let refused = io_err(std::io::ErrorKind::ConnectionRefused);
-        let mut transient = SendRetryState::new(SendRetryPolicy::TRANSIENT_ONLY, false, false);
+        let mut transient = SendRetryState::new(SendRetryPolicy::TEXT, false, false);
         for expected in [2, 5, 10] {
             assert_eq!(
                 transient.next_action(&refused),
@@ -459,6 +441,31 @@ mod tests {
             );
         }
         assert_eq!(transient.next_action(&refused), SendRetryAction::GiveUp);
+    }
+
+    #[test]
+    fn combined_state_holds_one_flood_and_transient_budget() {
+        let flood_err = rpc(420, "FLOOD_WAIT", Some(1));
+        let refused = io_err(std::io::ErrorKind::ConnectionRefused);
+        let mut state = SendRetryState::new(SendRetryPolicy::RICH_OP, false, false);
+        let mut floods = 0;
+        let mut transients = 0;
+        for _ in 0..10 {
+            if matches!(
+                state.next_action(&flood_err),
+                SendRetryAction::RetryFlood { .. }
+            ) {
+                floods += 1;
+            }
+            if matches!(
+                state.next_action(&refused),
+                SendRetryAction::RetryTransient { .. }
+            ) {
+                transients += 1;
+            }
+        }
+        assert_eq!(floods, 2);
+        assert_eq!(transients, 3);
     }
 
     #[test]
@@ -516,12 +523,18 @@ mod tests {
         let entity_err = rpc(400, "ENTITY_BOUNDS_INVALID", None);
 
         let mut rich = SendRetryState::new(SendRetryPolicy::RICH_OP, true, true);
-        assert_eq!(rich.next_action(&refused), SendRetryAction::GiveUp);
+        assert_eq!(
+            rich.next_action(&refused),
+            SendRetryAction::RetryTransient {
+                delay: Duration::from_secs(2)
+            }
+        );
         assert_eq!(rich.next_action(&thumb_err), SendRetryAction::DropThumbnail);
 
         let mut flood_only = SendRetryState::new(SendRetryPolicy::FLOOD_ONLY, true, true);
         assert_eq!(flood_only.next_action(&file_err), SendRetryAction::GiveUp);
         assert_eq!(flood_only.next_action(&entity_err), SendRetryAction::GiveUp);
+        assert_eq!(flood_only.next_action(&refused), SendRetryAction::GiveUp);
     }
 
     #[test]

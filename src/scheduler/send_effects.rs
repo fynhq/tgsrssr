@@ -162,7 +162,7 @@ impl SendSuccessCtx<'_> {
         mark_log: &'static str,
     ) -> bool {
         record_and_mark_sent(
-            &self.state.db,
+            self.state,
             self.chat_id,
             self.feed_url,
             self.entry_id,
@@ -174,6 +174,27 @@ impl SendSuccessCtx<'_> {
 }
 
 async fn record_and_mark_sent(
+    state: &AppState,
+    chat_id: &str,
+    feed_url: &str,
+    entry_id: &str,
+    outcome: &push::SendOutcome,
+    mark_log: &'static str,
+) -> bool {
+    let marked = mark_delivered(&state.db, chat_id, feed_url, entry_id, outcome, mark_log).await;
+    if marked {
+        state
+            .forget_delivered_unmarked(chat_id, feed_url, entry_id)
+            .await;
+    } else {
+        state
+            .remember_delivered_unmarked(chat_id, feed_url, entry_id)
+            .await;
+    }
+    marked
+}
+
+async fn mark_delivered(
     db_pool: &Db,
     chat_id: &str,
     feed_url: &str,
@@ -438,7 +459,7 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let marked = record_and_mark_sent(
+        let marked = mark_delivered(
             &db,
             "1",
             "https://example.com/feed",

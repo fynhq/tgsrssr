@@ -364,7 +364,7 @@ async fn run_fetch_cycle(
 
         if verdict == policy::PlatformRound::AllFailed {
             if let Some(prev) = read_streak(state, &streak_key, p).await {
-                let streak = if prev > 0 { prev + 1 } else { 1 };
+                let streak = if prev > 0 { prev.saturating_add(1) } else { 1 };
                 if let Err(e) = db::set_setting(&state.db, &streak_key, &streak.to_string()).await {
                     warn!(platform = p, error = %e, "streak write failed");
                 }
@@ -379,7 +379,11 @@ async fn run_fetch_cycle(
             }
         } else if verdict == policy::PlatformRound::AllOk {
             if let Some(streak) = read_streak(state, &streak_key, p).await {
-                let ok_streak = if streak < 0 { streak - 1 } else { -1 };
+                let ok_streak = if streak < 0 {
+                    streak.saturating_sub(1)
+                } else {
+                    -1
+                };
                 if let Err(e) =
                     db::set_setting(&state.db, &streak_key, &ok_streak.to_string()).await
                 {
@@ -459,7 +463,36 @@ async fn entry_already_handled(
     entry_id: &str,
 ) -> anyhow::Result<bool> {
     let (sent, queued) = db::entry_dedup_state(&state.db, chat_id, feed_url, entry_id).await?;
-    Ok(sent || queued)
+    if sent || queued {
+        return Ok(true);
+    }
+    if state
+        .is_delivered_unmarked(chat_id, feed_url, entry_id)
+        .await
+    {
+        match db::mark_entry_sent(&state.db, chat_id, feed_url, entry_id).await {
+            Ok(()) => {
+                state
+                    .forget_delivered_unmarked(chat_id, feed_url, entry_id)
+                    .await;
+                info!(
+                    chat_id = chat_id,
+                    feed = %feed_url,
+                    entry_id = entry_id,
+                    "marked previously delivered entry"
+                );
+            }
+            Err(e) => warn!(
+                chat_id = chat_id,
+                feed = %feed_url,
+                entry_id = entry_id,
+                error = %e,
+                "previously delivered entry still unmarked; skipping resend"
+            ),
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 struct SendFailureCtx<'a> {
@@ -706,26 +739,12 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
     let eid = ctx.entry_id;
     let prepared = ctx.prepared;
     let notify_warnings = prepared.notify_warnings(state.config.notify_oversized_media);
-    let has_download_warnings = !prepared.warnings.is_empty();
     let notify_oversized = state.config.notify_oversized_media;
     let oversized = &prepared.oversized_videos;
 
     if ctx.mode == ContentMode::MediaOnly && prepared.items.is_empty() {
         let entry_link = fetcher::entry_link(entry).unwrap_or_default();
-        if notify_oversized {
-            notify_oversized_videos(
-                bot,
-                lang,
-                owner_id,
-                chat_title,
-                &entry_link,
-                None,
-                false,
-                oversized,
-            )
-            .await;
-        }
-        if has_download_warnings {
+        if prepared.download_failed {
             let retry_key = db::setting_key::media_dl_fail(&cfg.chat_id, &cfg.feed_url, eid);
             let stored = match db::get_setting_i64(&state.db, &retry_key).await {
                 Ok(v) => v,
@@ -734,6 +753,19 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
                     return Ok(MediaGateAction::DeferContinue);
                 }
             };
+            if notify_oversized && stored == 0 {
+                notify_oversized_videos(
+                    bot,
+                    lang,
+                    owner_id,
+                    chat_title,
+                    &entry_link,
+                    None,
+                    false,
+                    oversized,
+                )
+                .await;
+            }
             let step = policy::media_retry_step(true, true, stored, !notify_warnings.is_empty());
             match step {
                 policy::MediaRetryStep::Abandon { fail_count } => {
@@ -752,6 +784,7 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
                     notify_owner_html(bot, state, &cfg.chat_id, &msg).await;
                     db::delete_setting(&state.db, &retry_key).await.ok();
                     db::mark_entry_sent(&state.db, &cfg.chat_id, &cfg.feed_url, eid).await?;
+                    return Ok(MediaGateAction::Continue);
                 }
                 policy::MediaRetryStep::Retry { fail_count, notify } => {
                     if let Err(e) =
@@ -781,17 +814,36 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
                     }
                     return Ok(MediaGateAction::DeferContinue);
                 }
-                policy::MediaRetryStep::Proceed => {
-                    unreachable!("media-only retry step cannot proceed")
-                }
-                policy::MediaRetryStep::Degrade { .. } => {
-                    unreachable!("media-only retry step cannot degrade")
-                }
+                _ => unreachable!("media-only download-failure step kind mismatch"),
             }
         }
-        if !has_download_warnings {
-            db::mark_entry_sent(&state.db, &cfg.chat_id, &cfg.feed_url, eid).await?;
+        if notify_oversized && !oversized.is_empty() {
+            notify_oversized_videos(
+                bot,
+                lang,
+                owner_id,
+                chat_title,
+                &entry_link,
+                None,
+                false,
+                oversized,
+            )
+            .await;
         }
+        if !notify_warnings.is_empty() {
+            notify_download_failed(
+                bot,
+                lang,
+                owner_id,
+                feed_title,
+                &notify_warnings,
+                "",
+                None,
+                &entry_link,
+            )
+            .await;
+        }
+        db::mark_entry_sent(&state.db, &cfg.chat_id, &cfg.feed_url, eid).await?;
         return Ok(MediaGateAction::Continue);
     }
 
@@ -878,9 +930,11 @@ async fn handle_fetch_failure(
 
     if marks_cookie_expired(e, &err_msg) {
         if let Some(p) = platform_of_url(&sub.feed_url) {
-            db::set_setting(&state.db, &db::setting_key::cookie_expired_notified(p), "1")
-                .await
-                .ok();
+            if let Err(werr) =
+                db::set_setting(&state.db, &db::setting_key::cookie_expired_notified(p), "1").await
+            {
+                warn!(platform = p, error = %werr, "cookie expired flag write failed");
+            }
         }
     }
 
@@ -896,13 +950,21 @@ async fn handle_fetch_failure(
         }
         info!(feed = %sub.feed_url, errors = count, "subscription auto-disabled");
         let notify_key = db::setting_key::auto_disable_notified(&sub.chat_id, &sub.feed_url);
-        let already_notified = db::get_setting(&state.db, &notify_key)
-            .await
-            .ok()
-            .flatten()
-            .is_some();
+        let already_notified = match db::get_setting(&state.db, &notify_key).await {
+            Ok(v) => v.is_some(),
+            Err(e) => {
+                warn!(
+                    feed = %sub.feed_url,
+                    error = %e,
+                    "auto_disable_notified read failed, skipping notice this round"
+                );
+                true
+            }
+        };
         if !already_notified {
-            db::set_setting(&state.db, &notify_key, "1").await.ok();
+            if let Err(e) = db::set_setting(&state.db, &notify_key, "1").await {
+                warn!(feed = %sub.feed_url, error = %e, "auto_disable_notified write failed");
+            }
             let name = sub
                 .feed_title
                 .as_deref()
@@ -1013,6 +1075,27 @@ async fn prepare_entry_for_send(
                 entry_id = %eid,
                 error = %e,
                 "pre-send dedup recheck failed, deferring remaining entries"
+            );
+            return Ok(Err(policy::FlowAction::DeferBreak));
+        }
+    }
+    match db::subscription_deliverable(&state.db, &cfg.chat_id, &cfg.feed_url).await {
+        Ok(Some(true)) => {}
+        Ok(state_now) => {
+            warn!(
+                feed = %cfg.feed_url,
+                chat_id = %cfg.chat_id,
+                deliverable = ?state_now,
+                "subscription became undeliverable mid-round, deferring remaining entries"
+            );
+            return Ok(Err(policy::FlowAction::DeferBreak));
+        }
+        Err(e) => {
+            warn!(
+                feed = %cfg.feed_url,
+                chat_id = %cfg.chat_id,
+                error = %e,
+                "delivery-state recheck failed, deferring remaining entries"
             );
             return Ok(Err(policy::FlowAction::DeferBreak));
         }
@@ -1314,7 +1397,9 @@ async fn process_feed(
                 warn!(feed = %sub.feed_url, error = %e, "reset error count failed");
             }
             let notify_key = db::setting_key::auto_disable_notified(&sub.chat_id, &sub.feed_url);
-            db::delete_setting(&state.db, &notify_key).await.ok();
+            if let Err(e) = db::delete_setting(&state.db, &notify_key).await {
+                warn!(feed = %sub.feed_url, error = %e, "auto_disable_notified clear failed");
+            }
 
             if fr.not_modified {
                 return Ok(FeedStatus::Ok);
@@ -1364,6 +1449,12 @@ async fn process_feed(
                 Ok(cfg) => cfg,
                 Err(e) => {
                     warn!(feed = %cfg.feed_url, error = %e, "feed filter read failed, deferring feed");
+                    note_platform_failure(
+                        stats,
+                        &cfg.feed_url,
+                        format!("filter config read failed: {:#}", e),
+                    )
+                    .await;
                     return Ok(FeedStatus::Failed);
                 }
             };
@@ -1385,6 +1476,12 @@ async fn process_feed(
                         error = %e,
                         "sent-entry batch query failed after fetch, deferring feed"
                     );
+                    note_platform_failure(
+                        stats,
+                        &cfg.feed_url,
+                        format!("sent-entry query failed: {:#}", e),
+                    )
+                    .await;
                     return Ok(FeedStatus::Failed);
                 }
             };
@@ -1397,6 +1494,12 @@ async fn process_feed(
                             error = %e,
                             "outbox batch query failed after fetch, deferring feed"
                         );
+                        note_platform_failure(
+                            stats,
+                            &cfg.feed_url,
+                            format!("outbox query failed: {:#}", e),
+                        )
+                        .await;
                         return Ok(FeedStatus::Failed);
                     }
                 };
@@ -1525,17 +1628,22 @@ async fn process_feed(
             }
 
             if !deferred {
-                db::update_fetch_headers(
+                if let Err(e) = db::update_fetch_headers(
                     &state.db,
                     sub.id,
                     fr.http_etag.as_deref(),
                     fr.http_last_modified.as_deref(),
                 )
                 .await
-                .ok();
+                {
+                    warn!(feed = %sub.feed_url, error = %e, "fetch header update failed");
+                }
             }
         }
-        Err(FeedFetchError::Deferred) => return Ok(FeedStatus::Failed),
+        Err(FeedFetchError::Deferred) => {
+            note_platform_failure(stats, &sub.feed_url, "fetch deferred".to_string()).await;
+            return Ok(FeedStatus::Failed);
+        }
         Err(FeedFetchError::Failed(e)) => {
             feed_failed = true;
             handle_fetch_failure(state, bot, &sub, lang, &e, stats).await?;
@@ -1551,6 +1659,12 @@ async fn process_feed(
 
 fn platform_of_url(feed_url: &str) -> Option<&'static str> {
     crate::platforms::platform_for_url(feed_url).map(|p| p.id)
+}
+
+async fn note_platform_failure(stats: &PlatRoundStats, feed_url: &str, msg: String) {
+    if let Some(p) = platform_of_url(feed_url) {
+        stats.last_err.lock().await.insert(p, msg);
+    }
 }
 
 fn cooldown_active(stored: Option<&str>, now: i64) -> bool {
@@ -1726,7 +1840,7 @@ async fn bump_send_failure(state: &AppState, cfg: &db::EffectiveConfig) -> i64 {
             return 0;
         }
     };
-    let count = stored + 1;
+    let count = stored.saturating_add(1);
     if let Err(e) = db::set_setting(&state.db, &key, &count.to_string()).await {
         warn!(feed = %cfg.feed_url, error = %e, "send-failure counter write failed");
         return 0;
@@ -2043,8 +2157,6 @@ async fn run_outbox_retry(
                     "outbox retry: all media files expired, sending as text"
                 );
             }
-            maybe_notify_outbox_media_lost(bot, state, &row, original_count, media_items.len())
-                .await;
         }
         let chat_id: i64 = match row.chat_id.parse() {
             Ok(id) => id,
@@ -2074,6 +2186,34 @@ async fn run_outbox_retry(
                 skipped += 1;
                 continue;
             }
+        }
+
+        if state
+            .is_delivered_unmarked(&row.chat_id, &row.feed_url, &row.entry_id)
+            .await
+        {
+            match db::mark_entry_sent(&state.db, &row.chat_id, &row.feed_url, &row.entry_id).await {
+                Ok(()) => {
+                    state
+                        .forget_delivered_unmarked(&row.chat_id, &row.feed_url, &row.entry_id)
+                        .await;
+                    info!(entry_id = %row.entry_id, feed = %row.feed_url, "outbox entry previously delivered; marked sent and dropped");
+                    if let Err(e) = db::outbox_delete(&state.db, row.id).await {
+                        warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to delete entry");
+                    }
+                    dropped += 1;
+                }
+                Err(e) => {
+                    warn!(entry_id = %row.entry_id, feed = %row.feed_url, error = %e, "outbox entry previously delivered but mark still fails; skipping send");
+                    skipped += 1;
+                }
+            }
+            continue;
+        }
+
+        if media_lost {
+            maybe_notify_outbox_media_lost(bot, state, &row, original_count, media_items.len())
+                .await;
         }
 
         let outbox_meta: Option<crate::entrymeta::EntryMeta> = if row.meta_json.is_empty() {
@@ -2181,7 +2321,7 @@ async fn run_outbox_retry(
                         ),
                     }
                 }
-                let attempts = row.attempts + 1;
+                let attempts = row.attempts.saturating_add(1);
                 retried += 1;
                 let backoff = outbox_backoff_secs(attempts);
                 let retry_now = Timestamp::now().as_second();

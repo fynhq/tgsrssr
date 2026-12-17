@@ -164,8 +164,8 @@ pub async fn migrate_chat_id(db: &Db, old_chat_id: &str, new_chat_id: &str) -> a
         setting_key::MEDIA_DL_FAIL_PREFIX,
         setting_key::SEND_FAIL_PREFIX,
     ] {
-        let old_prefix = format!("{}{}:", prefix, old_chat_id);
-        let new_prefix = format!("{}{}:", prefix, new_chat_id);
+        let old_prefix = setting_key::chat_prefix(prefix, old_chat_id);
+        let new_prefix = setting_key::chat_prefix(prefix, new_chat_id);
         sqlx::query(
             "UPDATE OR IGNORE settings
              SET key = ? || substr(key, length(?) + 1)

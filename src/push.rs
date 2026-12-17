@@ -135,6 +135,7 @@ pub async fn send_poll(
                     SendRetryAction::RetryFlood { delay } => {
                         tracing::warn!(chat_id = chat_id, wait_secs = delay.as_secs(), error = %format!("{:#}", err), "poll send flood control, backing off");
                         tokio::time::sleep(delay).await;
+                        pace(chat_id).await;
                         continue;
                     }
                     SendRetryAction::RetryTransient { delay } => {
@@ -232,7 +233,6 @@ pub async fn send_text_only(
                     );
                     return Ok(SendOutcome {
                         entry_link: fetcher::entry_link(entry),
-                        text_only: true,
                         uncertain: true,
                         ..SendOutcome::default()
                     });
@@ -276,6 +276,15 @@ pub enum ContentMode {
 }
 
 impl ContentMode {
+    pub const CANONICAL: [&'static str; 6] = [
+        "title_link",
+        "title_summary",
+        "title_content",
+        "title_only",
+        "content_only",
+        "media_only",
+    ];
+
     pub fn from_str(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
             "title_summary" | "titlesummary" => Self::TitleSummary,
@@ -304,6 +313,8 @@ pub enum SourceDisplay {
 }
 
 impl SourceDisplay {
+    pub const CANONICAL: [&'static str; 3] = ["source", "author", "none"];
+
     pub fn from_str(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
             "author" => Self::Author,
@@ -711,6 +722,7 @@ struct TailDelivery {
     poll_failed: bool,
     // A caption carrier failed ambiguously before anything was delivered; never replay the entry.
     carrier_uncertain: bool,
+    last_carrier_error: Option<anyhow::Error>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -746,6 +758,7 @@ impl TailDelivery {
             media_failed,
             poll_failed: false,
             carrier_uncertain: false,
+            last_carrier_error: None,
         }
     }
 
@@ -780,13 +793,17 @@ impl TailDelivery {
         if group {
             match send_doc_group(bot, db, chat_id, docs, cap, reply_to).await {
                 Ok(msgs) => {
+                    if carries_caption {
+                        self.caption_delivered = true;
+                    }
                     self.first_doc = msgs.into_iter().next();
                 }
                 Err((delivered, e)) => {
+                    let err_str = format!("{:#}", e);
                     if !doc_fallback_allowed(&e) {
                         tracing::warn!(
                             chat_id = chat_id,
-                            error = %format!("{:#}", e),
+                            error = %err_str,
                             delivered = delivered.len(),
                             total_docs = docs.len(),
                             "doc group outcome uncertain, not retrying remaining documents"
@@ -797,16 +814,18 @@ impl TailDelivery {
                         if carries_caption && delivered.is_empty() {
                             self.carrier_uncertain = true;
                         }
+                        self.last_carrier_error = Some(e);
                         self.media_failed = true;
                         return;
                     }
                     tracing::warn!(
                         chat_id = chat_id,
-                        error = %format!("{:#}", e),
+                        error = %err_str,
                         delivered = delivered.len(),
                         total_docs = docs.len(),
                         "doc group send failed, falling back to one-by-one"
                     );
+                    self.last_carrier_error = Some(e);
                     let mut chain_id = reply_to;
                     if let Some(first) = delivered.first() {
                         self.first_doc = Some(first.clone());
@@ -822,6 +841,9 @@ impl TailDelivery {
                         };
                         match send_doc_msg(bot, db, chat_id, d, cap, chain_id).await {
                             Ok(m) => {
+                                if !cap.is_empty() {
+                                    self.caption_delivered = true;
+                                }
                                 if self.first_doc.is_none() {
                                     self.first_doc = Some(m.clone());
                                 }
@@ -832,6 +854,7 @@ impl TailDelivery {
                             Err(e) => {
                                 tracing::warn!(chat_id = chat_id, error = %e, "document send failed");
                                 self.media_failed = true;
+                                self.last_carrier_error = Some(e);
                                 break;
                             }
                         }
@@ -846,6 +869,9 @@ impl TailDelivery {
         for d in docs {
             match send_doc_msg(bot, db, chat_id, d, cap, reply_to).await {
                 Ok(m) => {
+                    if !cap.is_empty() {
+                        self.caption_delivered = true;
+                    }
                     if self.first_doc.is_none() {
                         self.first_doc = Some(m.clone());
                     }
@@ -857,6 +883,7 @@ impl TailDelivery {
                 Err(e) => {
                     tracing::warn!(chat_id = chat_id, error = %e, "document send failed");
                     self.media_failed = true;
+                    self.last_carrier_error = Some(e);
                     break;
                 }
             }
@@ -900,6 +927,7 @@ impl TailDelivery {
                 }
             }
             Err((sent, delivered, e)) => {
+                let ambiguous = crate::sendpolicy::is_ambiguous_send_error(&e);
                 tracing::warn!(
                     chat_id = chat_id,
                     failed_op = sent,
@@ -908,8 +936,7 @@ impl TailDelivery {
                     "retweet inline images send failed"
                 );
                 self.media_failed = true;
-                if rt_is_sole_carrier && sent == 0 && crate::sendpolicy::is_ambiguous_send_error(&e)
-                {
+                if rt_is_sole_carrier && sent == 0 && ambiguous {
                     self.carrier_uncertain = true;
                 }
                 if rt_is_sole_carrier && sent > 0 {
@@ -918,6 +945,7 @@ impl TailDelivery {
                         self.anchor = delivered.map(|m| *m);
                     }
                 }
+                self.last_carrier_error = Some(e);
             }
         }
     }
@@ -970,6 +998,46 @@ impl TailDelivery {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn finish(
+        &mut self,
+        bot: &Client,
+        db: &Db,
+        chat_id: i64,
+        meta: Option<&crate::entrymeta::EntryMeta>,
+        docs: &[&MediaItem],
+        rt_photos: &[&MediaItem],
+        overflow: &[String],
+        caption: &str,
+        caption_above: bool,
+        group_docs: bool,
+    ) -> anyhow::Result<bool> {
+        self.send_documents(bot, db, chat_id, docs, caption, group_docs)
+            .await;
+        self.send_retweet_images(bot, db, chat_id, rt_photos, caption, caption_above)
+            .await;
+        self.send_overflow(bot, chat_id, overflow).await?;
+        match final_carrier_gate(
+            self.caption_delivered,
+            self.has_carrier(),
+            !docs.is_empty() || !rt_photos.is_empty(),
+            self.carrier_uncertain,
+        ) {
+            CarrierGate::Proceed => {}
+            CarrierGate::MissingUncertain => return Ok(true),
+            CarrierGate::MissingUndelivered => {
+                let context =
+                    "all caption carriers (documents/retweet images) failed to send; caption undelivered";
+                return Err(match self.last_carrier_error.take() {
+                    Some(e) => e.context(context),
+                    None => anyhow::anyhow!(context),
+                });
+            }
+        }
+        self.send_poll(bot, chat_id, meta).await;
+        Ok(false)
+    }
+
     fn into_outcome(
         self,
         entry: &Entry,
@@ -1015,47 +1083,67 @@ async fn fallback_after_main_media_failure(
     overflow_chunks: &[String],
     sent: usize,
     delivered: Option<&Message>,
-    error: &anyhow::Error,
+    error: anyhow::Error,
 ) -> anyhow::Result<SendOutcome> {
     let mut tail = TailDelivery::new(delivered.cloned(), sent > 0, true);
     let text_only = sent == 0;
     let mut text_delivered = sent > 0;
     let mut text_partial = false;
-    if sent > 0 {
-        tail.send_overflow(bot, chat_id, overflow_chunks).await?;
-    } else if let Some((body, footer)) = format_entry_parts(entry, feed_title, author, opts, meta) {
-        match send_entry_msg(bot, chat_id, &body, &footer, opts.link_preview).await {
-            Ok(sent) => {
-                tail.anchor = Some(sent.first);
-                tail.caption_delivered = true;
-                text_delivered = true;
-                text_partial = sent.partial;
-            }
-            Err(te) => {
-                tracing::warn!(
-                    chat_id = chat_id,
-                    entry_id = %fetcher::entry_id(entry),
-                    error = %te,
-                    "text fallback also failed, propagating for outbox"
-                );
-                return Err(anyhow::anyhow!(
-                    "media send failed ({}) and text fallback also failed: {}",
-                    error,
-                    te
-                ));
+    let mut overflow_to_send: &[String] = overflow_chunks;
+    if sent == 0 {
+        overflow_to_send = &[];
+        if let Some((body, footer)) = format_entry_parts(entry, feed_title, author, opts, meta) {
+            match send_entry_msg(bot, chat_id, &body, &footer, opts.link_preview).await {
+                Ok(sent) => {
+                    tail.anchor = Some(sent.first);
+                    tail.caption_delivered = true;
+                    text_delivered = true;
+                    text_partial = sent.partial;
+                }
+                Err(te) => {
+                    tracing::warn!(
+                        chat_id = chat_id,
+                        entry_id = %fetcher::entry_id(entry),
+                        error = %te,
+                        "text fallback also failed"
+                    );
+                    if crate::sendpolicy::is_ambiguous_send_error(&te) {
+                        tracing::warn!(
+                            chat_id = chat_id,
+                            entry_id = %fetcher::entry_id(entry),
+                            "text fallback outcome uncertain; not replaying through outbox"
+                        );
+                        return Ok(SendOutcome {
+                            entry_link: fetcher::entry_link(entry),
+                            uncertain: true,
+                            ..SendOutcome::default()
+                        });
+                    }
+                    return Err(te.context(format!(
+                        "media send failed ({:#}) and text fallback also failed",
+                        error
+                    )));
+                }
             }
         }
     }
     if !text_delivered {
-        return Err(anyhow::anyhow!(
-            "media send failed ({}) and no text fallback available",
-            error
-        ));
+        return Err(error.context("media send failed and no text fallback available"));
     }
-    tail.send_documents(bot, db, chat_id, docs, "", false).await;
-    tail.send_retweet_images(bot, db, chat_id, rt_photos, "", false)
-        .await;
-    tail.send_poll(bot, chat_id, meta).await;
+    let _ = tail
+        .finish(
+            bot,
+            db,
+            chat_id,
+            meta,
+            docs,
+            rt_photos,
+            overflow_to_send,
+            "",
+            false,
+            false,
+        )
+        .await?;
     Ok(tail.into_outcome(entry, text_only, text_partial, false))
 }
 
@@ -1271,7 +1359,7 @@ pub async fn send_entry_with_media(
                     &overflow_chunks,
                     sent,
                     delivered.as_deref(),
-                    &e,
+                    e,
                 )
                 .await;
             }
@@ -1279,40 +1367,33 @@ pub async fn send_entry_with_media(
     }
 
     let docs_to_send: &[&MediaItem] = if rich_delivered { &follow_docs } else { &docs };
-    tail.send_documents(bot, db, chat_id, docs_to_send, &caption, true)
-        .await;
-
-    tail.send_retweet_images(bot, db, chat_id, &rt_photos, &caption, caption_above)
-        .await;
-
-    if !rich_delivered {
-        tail.send_overflow(bot, chat_id, &overflow_chunks).await?;
+    let overflow_to_send: &[String] = if rich_delivered {
+        &[]
+    } else {
+        &overflow_chunks
+    };
+    let uncertain = tail
+        .finish(
+            bot,
+            db,
+            chat_id,
+            meta,
+            docs_to_send,
+            &rt_photos,
+            overflow_to_send,
+            &caption,
+            caption_above,
+            true,
+        )
+        .await?;
+    if uncertain {
+        tracing::warn!(
+            chat_id = chat_id,
+            entry_id = %fetcher::entry_id(entry),
+            "caption carrier outcome uncertain; not retrying through outbox"
+        );
     }
-
-    match final_carrier_gate(
-        tail.caption_delivered,
-        tail.has_carrier(),
-        !docs.is_empty() || !rt_photos.is_empty(),
-        tail.carrier_uncertain,
-    ) {
-        CarrierGate::Proceed => {}
-        CarrierGate::MissingUncertain => {
-            tracing::warn!(
-                chat_id = chat_id,
-                entry_id = %fetcher::entry_id(entry),
-                "caption carrier outcome uncertain; not retrying through outbox"
-            );
-            return Ok(tail.into_outcome(entry, false, false, true));
-        }
-        CarrierGate::MissingUndelivered => {
-            return Err(anyhow::anyhow!(
-                "all caption carriers (documents/retweet images) failed to send; caption undelivered"
-            ));
-        }
-    }
-
-    tail.send_poll(bot, chat_id, meta).await;
-    Ok(tail.into_outcome(entry, false, false, false))
+    Ok(tail.into_outcome(entry, false, false, uncertain))
 }
 
 enum RichOp<'a> {
@@ -1479,6 +1560,7 @@ where
                 SendRetryAction::RetryFlood { delay } => {
                     tracing::warn!(chat_id = chat_id, wait_secs = delay.as_secs(), error = %format!("{:#}", e), "send flood control, backing off");
                     tokio::time::sleep(delay).await;
+                    pace(chat_id).await;
                     continue;
                 }
                 SendRetryAction::RetryTransient { delay } => {
@@ -1585,10 +1667,9 @@ async fn send_rich_ops_with_retry(
     caption_above: bool,
     ops: &[RichOp<'_>],
     reply_first_to: Option<i32>,
-    ctx: &str,
+    _ctx: &str,
 ) -> Result<(usize, Option<Message>), RichSendFailure> {
-    let mut first_delivered: Option<Box<Message>> = None;
-    let mut res = send_rich_ops(
+    send_rich_ops(
         bot,
         db,
         chat_id,
@@ -1599,53 +1680,7 @@ async fn send_rich_ops_with_retry(
         reply_first_to,
         None,
     )
-    .await;
-    if let Err((_, first, _)) = &res {
-        first_delivered = first.clone();
-    }
-    let mut retry = SendRetryState::new(SendRetryPolicy::TRANSIENT_ONLY, false, false);
-    loop {
-        let retry_from = match &res {
-            Err((sent, _, e)) if *sent < ops.len() => match retry.next_action(e) {
-                SendRetryAction::RetryTransient { delay } => Some((*sent, delay)),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some((sent, delay)) = retry_from else {
-            break;
-        };
-        tracing::warn!(
-            chat_id = chat_id,
-            ctx = ctx,
-            resume = sent,
-            backoff = delay.as_secs(),
-            "rich send network error, backing off before retry"
-        );
-        tokio::time::sleep(delay).await;
-        let resume_anchor = first_delivered.as_ref().map(|m| m.id);
-        res = send_rich_ops(
-            bot,
-            db,
-            chat_id,
-            caption,
-            caption_above,
-            ops,
-            sent,
-            reply_first_to,
-            resume_anchor,
-        )
-        .await;
-        if first_delivered.is_none() {
-            if let Err((_, first, _)) = &res {
-                first_delivered = first.clone();
-            }
-        }
-    }
-    match res {
-        Ok((total, first)) => Ok((total, first_delivered.map(|m| *m).or(first))),
-        Err((sent, first, e)) => Err((sent, first_delivered.or(first), e)),
-    }
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1852,6 +1887,13 @@ where
                 SendRetryAction::RetryFlood { delay } => {
                     tracing::warn!(chat_id = chat_id, wait_secs = delay.as_secs(), error = %format!("{:#}", e), "op send flood control, backing off");
                     tokio::time::sleep(delay).await;
+                    pace(chat_id).await;
+                    continue;
+                }
+                SendRetryAction::RetryTransient { delay } => {
+                    tracing::warn!(chat_id = chat_id, backoff = delay.as_secs(), error = %format!("{:#}", e), "op send transient error, backing off");
+                    tokio::time::sleep(delay).await;
+                    pace(chat_id).await;
                     continue;
                 }
                 _ => return Err(e),
@@ -1960,6 +2002,16 @@ async fn send_single_html(
                         tokio::time::sleep(delay).await;
                         continue;
                     }
+                    SendRetryAction::RetryTransient { delay } => {
+                        tracing::warn!(
+                            chat_id = chat_id,
+                            backoff = delay.as_secs(),
+                            error = %format!("{:#}", err),
+                            "text send transient error, backing off"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
                     SendRetryAction::FallbackPlainText => {
                         tracing::warn!(
                             chat_id = chat_id,
@@ -1986,25 +2038,7 @@ pub(crate) async fn send_chunk_with_retry(
     link_preview: bool,
     reply_to: Option<i32>,
 ) -> anyhow::Result<Message> {
-    let mut retry = SendRetryState::new(SendRetryPolicy::TRANSIENT_ONLY, false, false);
-    loop {
-        match send_single_html(bot, chat_id, text, link_preview, reply_to).await {
-            Ok(m) => return Ok(m),
-            Err(e) => match retry.next_action(&e) {
-                SendRetryAction::RetryTransient { delay } => {
-                    tracing::warn!(
-                        chat_id = chat_id,
-                        backoff = delay.as_secs(),
-                        "text chunk send failed, retrying"
-                    );
-                    tokio::time::sleep(delay).await;
-                    pace(chat_id).await;
-                    continue;
-                }
-                _ => return Err(e),
-            },
-        }
-    }
+    send_single_html(bot, chat_id, text, link_preview, reply_to).await
 }
 
 pub fn tg_message_link(msg: &Message) -> Option<String> {
@@ -2068,6 +2102,29 @@ mod tests {
             1,
             &anyhow::Error::new(vaegram::Error::Timeout)
         ));
+    }
+
+    #[test]
+    fn context_wrapped_fallback_error_keeps_vaegram_classification() {
+        let media = vae_rpc(400, "CHAT_NOT_FOUND");
+        let wrapped = anyhow::Error::new(vaegram::Error::Timeout).context(format!(
+            "media send failed ({:#}) and text fallback also failed",
+            media
+        ));
+        assert_eq!(
+            crate::sendpolicy::classify_send_error(&wrapped),
+            crate::sendpolicy::SendFailureClass::Ambiguous
+        );
+
+        let media = vae_rpc(400, "CHAT_NOT_FOUND");
+        let wrapped = vae_rpc(403, "CHAT_FORBIDDEN").context(format!(
+            "media send failed ({:#}) and text fallback also failed",
+            media
+        ));
+        assert_eq!(
+            crate::sendpolicy::classify_send_error(&wrapped),
+            crate::sendpolicy::SendFailureClass::Fatal
+        );
     }
 
     #[tokio::test]

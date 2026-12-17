@@ -24,8 +24,11 @@ pub(super) fn media_retry_step(
     stored: i64,
     notify_warnings: bool,
 ) -> MediaRetryStep {
+    if !download_failed {
+        return MediaRetryStep::Proceed;
+    }
+    let fail_count = stored.saturating_add(1);
     if media_only {
-        let fail_count = stored.saturating_add(1);
         if fail_count >= MEDIA_DL_MAX_RETRIES {
             MediaRetryStep::Abandon { fail_count }
         } else {
@@ -34,18 +37,13 @@ pub(super) fn media_retry_step(
                 notify: notify_warnings,
             }
         }
-    } else if !download_failed {
-        MediaRetryStep::Proceed
-    } else {
-        let fail_count = stored.saturating_add(1);
-        if fail_count < MEDIA_DL_MAX_DEFER_ROUNDS {
-            MediaRetryStep::Retry {
-                fail_count,
-                notify: false,
-            }
-        } else {
-            MediaRetryStep::Degrade { fail_count }
+    } else if fail_count < MEDIA_DL_MAX_DEFER_ROUNDS {
+        MediaRetryStep::Retry {
+            fail_count,
+            notify: false,
         }
+    } else {
+        MediaRetryStep::Degrade { fail_count }
     }
 }
 
@@ -196,6 +194,14 @@ mod tests {
         );
         assert_eq!(
             media_retry_step(false, false, 5, true),
+            MediaRetryStep::Proceed
+        );
+        assert_eq!(
+            media_retry_step(true, false, 0, true),
+            MediaRetryStep::Proceed
+        );
+        assert_eq!(
+            media_retry_step(true, false, 9, true),
             MediaRetryStep::Proceed
         );
     }

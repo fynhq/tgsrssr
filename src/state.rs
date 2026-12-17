@@ -108,6 +108,43 @@ pub const PENDING_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 
 pub const HOST_DOWNLOAD_CONCURRENCY: usize = 3;
 
+const DELIVERED_UNMARKED_MAX: usize = 4096;
+
+#[derive(Default)]
+pub struct DeliveredUnmarked {
+    keys: std::collections::HashSet<String>,
+}
+
+impl DeliveredUnmarked {
+    fn entry_key(chat_id: &str, feed_url: &str, entry_id: &str) -> String {
+        format!("{chat_id}\u{1e}{feed_url}\u{1e}{entry_id}")
+    }
+
+    pub fn insert(&mut self, chat_id: &str, feed_url: &str, entry_id: &str) {
+        let key = Self::entry_key(chat_id, feed_url, entry_id);
+        if self.keys.len() >= DELIVERED_UNMARKED_MAX && !self.keys.contains(&key) {
+            if let Some(evicted) = self.keys.iter().next().cloned() {
+                self.keys.remove(&evicted);
+                tracing::warn!(
+                    cap = DELIVERED_UNMARKED_MAX,
+                    "delivered-unmarked set is full; evicted an entry"
+                );
+            }
+        }
+        self.keys.insert(key);
+    }
+
+    pub fn contains(&self, chat_id: &str, feed_url: &str, entry_id: &str) -> bool {
+        self.keys
+            .contains(&Self::entry_key(chat_id, feed_url, entry_id))
+    }
+
+    pub fn remove(&mut self, chat_id: &str, feed_url: &str, entry_id: &str) {
+        self.keys
+            .remove(&Self::entry_key(chat_id, feed_url, entry_id));
+    }
+}
+
 const MAX_HOST_BUCKETS: usize = 512;
 
 fn cap_host_buckets(map: &mut HashMap<String, Arc<Semaphore>>, host: &str) {
@@ -153,6 +190,7 @@ pub struct AppState {
     pub cleanup_active: Arc<AtomicBool>,
     pub pending_ops: Arc<Mutex<HashMap<(i64, i64), PendingOp>>>,
     pub unsuball_inflight: Arc<std::sync::Mutex<std::collections::HashSet<(i64, i32)>>>,
+    pub delivered_unmarked: Arc<Mutex<DeliveredUnmarked>>,
     pub cookies: Arc<RwLock<HashMap<String, String>>>,
     pub weibo_visitor_cookie: Arc<Mutex<Option<(String, std::time::Instant)>>>,
     pub weibo_visitor_cookie_fetch: Arc<tokio::sync::Mutex<()>>,
@@ -231,6 +269,7 @@ impl AppState {
             user_sub_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_ops: Arc::new(Mutex::new(HashMap::new())),
             unsuball_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            delivered_unmarked: Arc::new(Mutex::new(DeliveredUnmarked::default())),
         })
     }
 
@@ -343,6 +382,32 @@ impl AppState {
 
     pub async fn get_cookie(&self, platform: &str) -> Option<String> {
         self.cookies.read().await.get(platform).cloned()
+    }
+
+    pub async fn remember_delivered_unmarked(&self, chat_id: &str, feed_url: &str, entry_id: &str) {
+        self.delivered_unmarked
+            .lock()
+            .await
+            .insert(chat_id, feed_url, entry_id);
+    }
+
+    pub async fn forget_delivered_unmarked(&self, chat_id: &str, feed_url: &str, entry_id: &str) {
+        self.delivered_unmarked
+            .lock()
+            .await
+            .remove(chat_id, feed_url, entry_id);
+    }
+
+    pub async fn is_delivered_unmarked(
+        &self,
+        chat_id: &str,
+        feed_url: &str,
+        entry_id: &str,
+    ) -> bool {
+        self.delivered_unmarked
+            .lock()
+            .await
+            .contains(chat_id, feed_url, entry_id)
     }
 
     pub async fn set_cookie(&self, platform: &str, value: &str) {
@@ -561,5 +626,25 @@ mod tests {
             MAX_HOST_BUCKETS,
             "requests to cached hosts must not evict"
         );
+    }
+
+    #[test]
+    fn delivered_unmarked_set_round_trips_and_stays_bounded() {
+        let mut set = DeliveredUnmarked::default();
+        set.insert("1", "https://a/feed", "e1");
+        assert!(set.contains("1", "https://a/feed", "e1"));
+        assert!(!set.contains("1", "https://a/feed", "e2"));
+        set.remove("1", "https://a/feed", "e1");
+        assert!(!set.contains("1", "https://a/feed", "e1"));
+
+        for i in 0..(DELIVERED_UNMARKED_MAX + 16) {
+            set.insert("1", "https://a/feed", &format!("e{i}"));
+        }
+        assert_eq!(set.keys.len(), DELIVERED_UNMARKED_MAX);
+        assert!(set.contains(
+            "1",
+            "https://a/feed",
+            &format!("e{}", DELIVERED_UNMARKED_MAX + 15)
+        ));
     }
 }

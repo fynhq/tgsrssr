@@ -66,6 +66,9 @@ pub mod setting_key {
     pub fn chat_prefix(prefix: &str, chat_id: &str) -> String {
         format!("{prefix}{chat_id}:")
     }
+    pub fn lang(user_id: i64) -> String {
+        format!("lang:{user_id}")
+    }
     pub fn cookie(platform: &str) -> String {
         format!("{}{}", COOKIE_PREFIX, platform)
     }

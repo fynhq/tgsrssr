@@ -59,36 +59,16 @@ mod tests {
         let json = serde_json::to_string(&meta).unwrap();
         assert_eq!(json, "{}");
         let back: EntryMeta = serde_json::from_str(&json).unwrap();
-        assert!(back.is_empty());
+        assert!(!back.prerendered_html);
+        assert!(back.poll.is_none());
+        assert!(back.retweet_images.is_empty());
     }
 
     #[test]
     fn serde_empty_string_deserializes_to_none() {
         let back: EntryMeta = serde_json::from_str("{}").unwrap();
-        assert!(back.is_empty());
-    }
-
-    #[test]
-    fn is_empty_logic() {
-        assert!(EntryMeta::default().is_empty());
-        assert!(!EntryMeta {
-            prerendered_html: true,
-            ..Default::default()
-        }
-        .is_empty());
-        assert!(!EntryMeta {
-            retweet_images: vec!["x".to_string()],
-            ..Default::default()
-        }
-        .is_empty());
-        assert!(!EntryMeta {
-            poll: Some(PollData {
-                question: "q".into(),
-                options: vec!["a".into(), "b".into()],
-                is_multi_select: false
-            }),
-            ..Default::default()
-        }
-        .is_empty());
+        assert!(!back.prerendered_html);
+        assert!(back.poll.is_none());
+        assert!(back.retweet_images.is_empty());
     }
 }

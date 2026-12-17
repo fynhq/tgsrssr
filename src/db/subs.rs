@@ -265,6 +265,24 @@ pub async fn rename_subscription_auto(db: &Db, sub_id: i64, new_title: &str) -> 
     Ok(())
 }
 
+pub async fn subscription_deliverable(
+    db: &Db,
+    chat_id: &str,
+    feed_url: &str,
+) -> anyhow::Result<Option<bool>> {
+    let row = sqlx::query(
+        "SELECT s.active, ch.enabled
+           FROM subscriptions s
+           JOIN chats ch ON ch.chat_id = s.chat_id
+          WHERE s.chat_id = ? AND s.feed_url = ?",
+    )
+    .bind(chat_id)
+    .bind(feed_url)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| r.get::<i64, _>("active") != 0 && r.get::<i64, _>("enabled") != 0))
+}
+
 pub async fn get_effective_config(
     db: &Db,
     chat_id: &str,
