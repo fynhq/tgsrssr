@@ -26,7 +26,7 @@ fn anchor_href(tag: &str) -> Option<&str> {
         .map(|m| m.as_str())
 }
 static RE_ENTITY_REF: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"^&(?:[a-zA-Z][a-zA-Z0-9]{1,31}|#[1-9][0-9]{0,6}|#[xX][0-9a-fA-F]{1,6});")
+    regex::Regex::new(r"^&(?:[a-zA-Z][a-zA-Z0-9]{1,31}|#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});")
         .unwrap()
 });
 pub(crate) static RE_BQ_OPEN_TAG: LazyLock<regex::Regex> =
@@ -99,6 +99,41 @@ pub fn take_utf16_prefix(s: &str, max_units: usize) -> &str {
         units += lu;
     }
     s
+}
+
+// Hard cuts must not split an entity reference: back the cut up to the '&' when it lands mid-entity.
+fn take_html_prefix_safe(s: &str, max_units: usize) -> &str {
+    let head = take_utf16_prefix(s, max_units);
+    if head.is_empty() {
+        return head;
+    }
+    let bytes = head.len();
+    let window_start = s[..bytes]
+        .char_indices()
+        .rev()
+        .take(40)
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let Some(rel) = s[window_start..bytes].rfind('&') else {
+        return head;
+    };
+    let amp = window_start + rel;
+    if s[amp..bytes].contains(';') {
+        return head;
+    }
+    let tail = &s[bytes..];
+    let Some(semi_rel) = tail.find(';') else {
+        return head;
+    };
+    if semi_rel > 40 {
+        return head;
+    }
+    if amp > 0 {
+        &s[..amp]
+    } else {
+        &s[..bytes + semi_rel + 1]
+    }
 }
 
 pub fn truncate_text(s: &str, max_units: usize) -> String {
@@ -247,10 +282,21 @@ fn has_visible_content(s: &str) -> bool {
 }
 
 fn entity_is_space(entity: &str) -> bool {
-    matches!(
-        entity.to_ascii_lowercase().as_str(),
-        "&nbsp;" | "&#160;" | "&#xa0;"
-    )
+    let lower = entity.to_ascii_lowercase();
+    if matches!(lower.as_str(), "&nbsp;" | "&nonbreakingspace;") {
+        return true;
+    }
+    lower
+        .strip_prefix("&#")
+        .and_then(|num| num.strip_suffix(';'))
+        .and_then(|num| {
+            if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                num.parse::<u32>().ok()
+            }
+        })
+        .is_some_and(|code| code == 0xA0)
 }
 
 pub fn escape_html(s: &str) -> String {
@@ -307,9 +353,15 @@ pub fn decode_entities(s: &str) -> String {
         let body = &candidate[..semi];
         let decoded = if let Some(num) = body.strip_prefix('#') {
             let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
-                u32::from_str_radix(hex, 16).ok()
-            } else {
+                if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    None
+                }
+            } else if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
                 num.parse::<u32>().ok()
+            } else {
+                None
             };
             code.and_then(char::from_u32).map(|c| {
                 if c == '\u{a0}' {
@@ -453,7 +505,6 @@ pub fn unescape_html(s: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
-        .replace("&#39;", "'")
         .replace("&amp;", "&")
 }
 
@@ -503,7 +554,17 @@ pub fn normalize_blockquote_fold(html: &str) -> String {
     out
 }
 
+// Recursive suffix/inner splits are capped; past this depth the iterative safe splitter takes over.
+const MAX_SPLIT_DEPTH: u32 = 16;
+
 pub fn split_html(text: &str, limit: usize) -> Vec<String> {
+    split_html_inner(text, limit, 0)
+}
+
+fn split_html_inner(text: &str, limit: usize, depth: u32) -> Vec<String> {
+    if depth >= MAX_SPLIT_DEPTH {
+        return split_html_safe(text, limit);
+    }
     if visible_len(text) <= limit {
         return vec![text.to_string()];
     }
@@ -597,7 +658,7 @@ pub fn split_html(text: &str, limit: usize) -> Vec<String> {
                 for line in inner.split('\n') {
                     let mut rest = line;
                     while utf16_len(rest) > inner_limit {
-                        let head = take_utf16_prefix(rest, inner_limit);
+                        let head = take_html_prefix_safe(rest, inner_limit);
                         let candidate = if cur.is_empty() {
                             head.to_string()
                         } else {
@@ -641,7 +702,7 @@ pub fn split_html(text: &str, limit: usize) -> Vec<String> {
                     chunks.push(format!("{}{}{}", open_tag, c, close_tag));
                 }
                 if !suffix.trim().is_empty() {
-                    chunks.extend(split_html(suffix, limit));
+                    chunks.extend(split_html_inner(suffix, limit, depth + 1));
                 }
             } else if RE_BQ_OPEN_TAG.is_match(&para) {
                 const BQ_OPEN: &str = "<blockquote expandable>";
@@ -670,9 +731,9 @@ pub fn split_html(text: &str, limit: usize) -> Vec<String> {
                 let merge_first = !prefix.is_empty() && prefix_visible <= limit && budget >= 100;
 
                 let subs = if merge_first {
-                    split_html(inner, budget)
+                    split_html_inner(inner, budget, depth + 1)
                 } else {
-                    split_html(inner, inner_limit)
+                    split_html_inner(inner, inner_limit, depth + 1)
                 };
 
                 if prefix.is_empty() {
@@ -703,7 +764,7 @@ pub fn split_html(text: &str, limit: usize) -> Vec<String> {
                     }
                 }
                 if !suffix.trim().is_empty() {
-                    chunks.extend(split_html(suffix, limit));
+                    chunks.extend(split_html_inner(suffix, limit, depth + 1));
                 }
             } else {
                 if !current.is_empty() {
@@ -1048,7 +1109,11 @@ pub fn split_html_safe(text: &str, limit: usize) -> Vec<String> {
             );
             let plain = strip_html_tags(&remaining);
             if visible_len(&plain) > limit {
-                chunks.extend(split_plain_utf16(&plain, limit));
+                chunks.extend(
+                    split_plain_utf16(&plain, limit)
+                        .into_iter()
+                        .map(|c| escape_html(&c)),
+                );
             } else {
                 chunks.push(remaining);
             }
@@ -1071,7 +1136,11 @@ pub fn split_html_safe(text: &str, limit: usize) -> Vec<String> {
             );
             let plain = strip_html_tags(&remaining);
             if visible_len(&plain) > limit {
-                chunks.extend(split_plain_utf16(&plain, limit));
+                chunks.extend(
+                    split_plain_utf16(&plain, limit)
+                        .into_iter()
+                        .map(|c| escape_html(&c)),
+                );
             } else {
                 chunks.push(remaining);
             }
@@ -1679,5 +1748,85 @@ second paragraph</a> tail"#;
         let out = split_html(&html, 100);
         assert!(!out.is_empty());
         assert!(out.iter().all(|c| visible_len(c) > 0), "{out:?}");
+    }
+
+    #[test]
+    fn split_html_caps_recursion_on_many_adjacent_blockquotes() {
+        let html = "<blockquote expandable>Q</blockquote>".repeat(2_000);
+        let out = split_html(&html, 1024);
+        assert!(!out.is_empty());
+        for c in &out {
+            assert!(visible_len(c) <= 1024, "chunk exceeds limit");
+        }
+        let total: usize = out.iter().map(|c| c.matches('Q').count()).sum();
+        assert_eq!(total, 2_000);
+    }
+
+    #[test]
+    fn split_html_caps_recursion_on_deeply_nested_blockquotes() {
+        let depth = 300;
+        let html = format!(
+            "{}{}{}",
+            "<blockquote>".repeat(depth),
+            "y".repeat(1500),
+            "</blockquote>".repeat(depth)
+        );
+        let out = split_html(&html, 1024);
+        assert!(!out.is_empty());
+        for c in &out {
+            assert!(visible_len(c) <= 1024, "chunk exceeds limit");
+        }
+        let total: usize = out.iter().map(|c| c.matches('y').count()).sum();
+        assert_eq!(total, 1500);
+    }
+
+    #[test]
+    fn pre_hard_cut_keeps_entity_references_whole() {
+        let line = format!("{}{}{}", "a".repeat(24), "&lt;", "b".repeat(30));
+        let html = format!("<pre><code>{}&#10;tail</code></pre>", line);
+        let out = split_html(&html, 50);
+        assert!(out.len() >= 2);
+        for c in &out {
+            assert!(visible_len(c) <= 50, "chunk exceeds limit: {c}");
+            let decoded = decode_entities(&strip_html_tags(c));
+            assert!(
+                !decoded.contains('&'),
+                "entity split across chunks: {c:?} -> {decoded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_html_safe_escapes_plain_fallback_chunks() {
+        let href = "x".repeat(60);
+        let html = format!(
+            "<a href=\"https://e.com/{href}\">&lt;b&gt;{}",
+            "y".repeat(30)
+        );
+        let out = split_html_safe(&html, 20);
+        assert!(!out.is_empty());
+        for c in &out {
+            assert!(visible_len(c) <= 20, "chunk exceeds limit: {c}");
+        }
+        let joined = out.join("");
+        assert!(
+            joined.contains("&lt;b&gt;"),
+            "decoded text must be re-escaped"
+        );
+        assert!(
+            !joined.contains("<b>"),
+            "raw tag must not leak into HTML chunks"
+        );
+    }
+
+    #[test]
+    fn numeric_entities_accept_leading_zeros_and_reject_plus_signs() {
+        assert_eq!(visible_len("&#039;"), 1);
+        assert_eq!(visible_len("&#0160;"), 1);
+        assert_eq!(decode_entities("&#039;"), "'");
+        assert_eq!(decode_entities("&#x041;"), "A");
+        assert_eq!(decode_entities("&#+65;"), "&#+65;");
+        assert_eq!(decode_entities("&#x+41;"), "&#x+41;");
+        assert_eq!(decode_entities("&#9999999;"), "&#9999999;");
     }
 }

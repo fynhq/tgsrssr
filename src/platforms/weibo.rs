@@ -7,7 +7,7 @@ use feed_rs::model::Entry;
 use jiff::{
     civil::{Date, DateTime, Time},
     tz::{Offset, TimeZone},
-    Span, Timestamp, ZonedDateTime,
+    Span, Timestamp,
 };
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -158,10 +158,35 @@ pub async fn fetch_weibo_user(
         anyhow::bail!("weibo getIndex returned 304 without a conditional request");
     }
     if status.is_redirection() {
-        return Err(crate::platforms::auth_expired(
-            "Weibo",
-            format!("getIndex redirected to login (HTTP {})", status),
-        ));
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let login_redirect = matches!(
+            status,
+            reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+        ) && ["login", "passport", "signin", "sso", "visitor"]
+            .iter()
+            .any(|needle| location.contains(needle));
+        if login_redirect {
+            return Err(crate::platforms::auth_expired(
+                "Weibo",
+                format!("getIndex redirected to login (HTTP {})", status),
+            ));
+        }
+        anyhow::bail!(
+            "weibo getIndex redirected unexpectedly (HTTP {}, location: {})",
+            status,
+            if location.is_empty() {
+                "<none>"
+            } else {
+                &location
+            }
+        );
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(crate::platforms::auth_expired("Weibo", "HTTP 401"));
@@ -766,8 +791,16 @@ fn mblog_to_entry(
 
     let is_markdown = mblog["md_render_mark"].as_i64() == Some(1)
         || mblog["style_config"]["md_render_mark"].as_i64() == Some(1);
+    let rt = &mblog["retweeted_status"];
+    let rt_is_markdown = !rt.is_null()
+        && (rt["md_render_mark"].as_i64() == Some(1)
+            || rt["style_config"]["md_render_mark"].as_i64() == Some(1));
+    let prerendered_html = is_markdown || rt_is_markdown;
     let text = if is_markdown {
         render_weibo_markdown(&text)
+    } else if prerendered_html {
+        // The body is emitted as prerendered Telegram HTML; sanitize the plain-HTML main post now.
+        crate::fetcher::html_to_telegram_html(&text)
     } else {
         text
     };
@@ -776,7 +809,6 @@ fn mblog_to_entry(
 
     append_weibo_media(&mut body, mblog, &id);
 
-    let rt = &mblog["retweeted_status"];
     if !rt.is_null() {
         let rt_mid = status_id_str(rt).unwrap_or_default();
         let rt_user = rt["user"]["screen_name"]
@@ -805,10 +837,8 @@ fn mblog_to_entry(
         let rt_text = strip_ui_icons(&absolutize_hrefs(
             rt_full_text.unwrap_or_else(|| rt["text"].as_str().unwrap_or_default()),
         ));
-        let rt_is_markdown = rt["md_render_mark"].as_i64() == Some(1)
-            || rt["style_config"]["md_render_mark"].as_i64() == Some(1);
-        // Both branches must yield Telegram-safe HTML: the whole entry body is marked
-        // prerendered when the outer post is markdown, so nothing sanitizes it later.
+        // Both branches must yield Telegram-safe HTML: the whole entry body is prerendered
+        // when the outer post or the retweet is markdown, so nothing sanitizes it later.
         let rt_text = if rt_is_markdown {
             render_weibo_inline(&rt_text)
         } else {
@@ -872,7 +902,7 @@ fn mblog_to_entry(
     let content_mime = "text/html";
 
     let meta = crate::entrymeta::EntryMeta {
-        prerendered_html: is_markdown,
+        prerendered_html,
         poll: poll_meta,
         retweet_images: rt_images,
     };
@@ -916,10 +946,8 @@ fn cst_midnight(date: Date, cst: &TimeZone) -> Option<Timestamp> {
 }
 
 fn parse_weibo_time_at(s: &str, now: Timestamp) -> Option<Timestamp> {
-    if let Some(rest) = s.split_once(' ').map(|(_, r)| r) {
-        if let Ok(dt) = ZonedDateTime::strptime("%b %d %H:%M:%S %z %Y", rest) {
-            return Some(dt.timestamp());
-        }
+    if let Some(ts) = super::parse_ctime_timestamp(s) {
+        return Some(ts);
     }
     if s == "刚刚" {
         return Some(now);
@@ -1420,7 +1448,37 @@ pub(crate) static MEDIA_ENRICH: super::MediaEnrich = super::MediaEnrich {
     referer: Some("https://weibo.com/"),
     upgrade_image_url,
     enrich_video_url: |state, owner_mid, url| Box::pin(enrich_video_url(state, owner_mid, url)),
+    video_owner_mid: Some(video_owner_mid),
+    is_placeholder_image: Some(is_placeholder_image),
+    is_video_link: Some(is_video_link),
 };
+
+static RE_VIDEO_OWNER_MID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)<video\b[^>]*?\bdata-weibo-mid\s*=\s*["']([^"']+)["']"#).unwrap()
+});
+static RE_VIDEO_CARD_TEXT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"[\w\u4e00-\u9fff]+的微博视频").unwrap());
+
+fn video_owner_mid(video_block: &str) -> Option<String> {
+    RE_VIDEO_OWNER_MID
+        .captures(video_block)
+        .map(|c| c[1].to_string())
+}
+
+fn is_placeholder_image(url: &str) -> bool {
+    url.to_lowercase().contains("article_default_picpath")
+}
+
+fn is_video_link(href: &str) -> bool {
+    let lower = href.to_lowercase();
+    lower.contains("video.weibo.com") || lower.contains("weibo.com/tv/")
+}
+
+pub(crate) fn strip_video_card_text(text: &str) -> Option<String> {
+    RE_VIDEO_CARD_TEXT
+        .is_match(text)
+        .then(|| RE_VIDEO_CARD_TEXT.replace_all(text, "").into_owned())
+}
 
 fn is_weibo_host(host: &str) -> bool {
     fn domain_or_subdomain(host: &str, domain: &str) -> bool {

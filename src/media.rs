@@ -18,9 +18,6 @@ static RE_VIDEO_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
 static RE_VIDEO_POSTER: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"<video\b[^>]*?\bposter\s*=\s*["']([^"']+)["']"#).unwrap()
 });
-static RE_VIDEO_OWNER_MID: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r#"(?is)<video\b[^>]*?\bdata-weibo-mid\s*=\s*["']([^"']+)["']"#).unwrap()
-});
 static RE_ANCHOR_BLOCK: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?is)<a\b[^>]*?href\s*=\s*["']([^"']*)["'][^>]*>.*?</a>"#).unwrap()
 });
@@ -65,7 +62,8 @@ const MAX_THUMB_BYTES: u64 = 190 * 1024;
 const MEDIA_BUDGET_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub struct MediaBudget {
-    used: std::sync::atomic::AtomicU64,
+    used: std::sync::Mutex<u64>,
+    commit_epoch: std::sync::atomic::AtomicU64,
     reserved: std::sync::atomic::AtomicU64,
     initialized: std::sync::atomic::AtomicBool,
     scan_failed: std::sync::atomic::AtomicBool,
@@ -76,13 +74,18 @@ pub struct MediaBudget {
 impl MediaBudget {
     pub fn new() -> Self {
         Self {
-            used: std::sync::atomic::AtomicU64::new(0),
+            used: std::sync::Mutex::new(0),
+            commit_epoch: std::sync::atomic::AtomicU64::new(0),
             reserved: std::sync::atomic::AtomicU64::new(0),
             initialized: std::sync::atomic::AtomicBool::new(false),
             scan_failed: std::sync::atomic::AtomicBool::new(false),
             refresh_lock: tokio::sync::Mutex::new(()),
             last_refresh: std::sync::Mutex::new(None),
         }
+    }
+
+    fn used_units(&self) -> u64 {
+        *self.used.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn invalidate(&self) {
@@ -93,6 +96,13 @@ impl MediaBudget {
 
     pub fn scan_failed(&self) -> bool {
         self.scan_failed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn release_committed(&self, units: u64) {
+        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        self.commit_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *used = used.saturating_sub(units);
     }
 
     fn release_reserved(&self, units: u64) {
@@ -115,8 +125,7 @@ impl MediaBudget {
         let _guard = self.refresh_lock.lock().await;
         let need_refresh = !self.initialized.load(std::sync::atomic::Ordering::Acquire)
             || self
-                .used
-                .load(std::sync::atomic::Ordering::Acquire)
+                .used_units()
                 .saturating_add(self.reserved.load(std::sync::atomic::Ordering::Acquire))
                 .saturating_add(want)
                 > cap;
@@ -128,11 +137,22 @@ impl MediaBudget {
                 .map(|t| t.elapsed() >= MEDIA_BUDGET_REFRESH)
                 .unwrap_or(true);
             if stale || !self.initialized.load(std::sync::atomic::Ordering::Acquire) {
+                let epoch_before = self.commit_epoch.load(std::sync::atomic::Ordering::SeqCst);
                 match crate::fsutil::dir_size(media_dir).await {
                     Ok(size) => {
-                        self.used.store(size, std::sync::atomic::Ordering::Release);
-                        self.scan_failed
-                            .store(false, std::sync::atomic::Ordering::Release);
+                        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+                        // A scan that overlapped a commit cannot be trusted: drop it and rescan later.
+                        if self.commit_epoch.load(std::sync::atomic::Ordering::SeqCst)
+                            == epoch_before
+                        {
+                            *used = size;
+                            self.scan_failed
+                                .store(false, std::sync::atomic::Ordering::Release);
+                            self.initialized
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            *self.last_refresh.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(std::time::Instant::now());
+                        }
                     }
                     Err(e) => {
                         warn!(
@@ -141,18 +161,19 @@ impl MediaBudget {
                             "media budget: directory scan failed; failing closed for new downloads"
                         );
                         // Unknown disk usage must not authorize writes; fail the reservation closed.
-                        self.used.store(cap, std::sync::atomic::Ordering::Release);
+                        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+                        *used = cap;
                         self.scan_failed
                             .store(true, std::sync::atomic::Ordering::Release);
+                        self.initialized
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        *self.last_refresh.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(std::time::Instant::now());
                     }
                 }
-                self.initialized
-                    .store(true, std::sync::atomic::Ordering::Release);
-                *self.last_refresh.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some(std::time::Instant::now());
             }
         }
-        let used = self.used.load(std::sync::atomic::Ordering::Acquire);
+        let used = self.used_units();
         let reserved = self.reserved.load(std::sync::atomic::Ordering::Acquire);
         let free = cap.saturating_sub(used.saturating_add(reserved));
         if free < MIN_MEDIA_FREE_BYTES {
@@ -189,9 +210,11 @@ impl MediaReservation<'_> {
 
     pub fn commit(&mut self, actual: u64) {
         self.budget.release_reserved(self.granted);
+        let mut used = self.budget.used.lock().unwrap_or_else(|p| p.into_inner());
         self.budget
-            .used
-            .fetch_add(actual, std::sync::atomic::Ordering::AcqRel);
+            .commit_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *used = used.saturating_add(actual);
         self.committed = true;
     }
 }
@@ -264,9 +287,6 @@ impl MediaKind {
 
 fn is_placeholder_image(url: &str) -> bool {
     let lower = url.to_lowercase();
-    if lower.contains("article_default_picpath") {
-        return true;
-    }
     let path_part = lower.split('?').next().unwrap_or(&lower);
     let file = path_part.rsplit('/').next().unwrap_or(path_part);
     ["placeholder", "default_pic", "default_cover"]
@@ -624,7 +644,11 @@ pub fn extract_media_urls(
         {
             return;
         }
-        if is_placeholder_image(&url) {
+        if is_placeholder_image(&url)
+            || media_enrich_for(&url)
+                .and_then(|e| e.is_placeholder_image)
+                .is_some_and(|f| f(&url))
+        {
             return;
         }
         let kind = MediaKind::from_mime_or_ext(&mime, &url);
@@ -648,12 +672,15 @@ pub fn extract_media_urls(
     if !body.is_empty() {
         for caps in RE_VIDEO_BLOCK.captures_iter(body) {
             let block = caps.get(0).unwrap().as_str();
-            let owner_mid = RE_VIDEO_OWNER_MID.captures(block).map(|c| c[1].to_string());
-            if let Some(src_caps) = RE_SOURCE_SRC.captures(block) {
-                let url = crate::htmltext::unescape_html(&src_caps[1]);
-                push(url, "video/unknown".to_string(), false, owner_mid.clone());
-            } else if let Some(tag_caps) = RE_VIDEO_SRC.captures(block) {
-                let url = crate::htmltext::unescape_html(&tag_caps[1]);
+            let url = RE_SOURCE_SRC
+                .captures(block)
+                .or_else(|| RE_VIDEO_SRC.captures(block))
+                .map(|c| crate::htmltext::unescape_html(&c[1]));
+            if let Some(url) = url {
+                let abs = absolutize_media_url(entry, &url);
+                let owner_mid = media_enrich_for(&abs)
+                    .and_then(|e| e.video_owner_mid)
+                    .and_then(|f| f(block));
                 push(url, "video/unknown".to_string(), false, owner_mid);
             }
         }
@@ -895,6 +922,7 @@ pub async fn prepare_entry_media(
             Ok(DownloadOutcome::Item(mut item)) => {
                 if single_media && item.is_gif {
                     debug!(url = %url, "single-media mode: GIF dropped after sniffing, trying next");
+                    state.media_budget.release_committed(item.size);
                     let _ = tokio::fs::remove_file(&item.path).await;
                     continue;
                 }
@@ -994,6 +1022,7 @@ pub async fn prepare_entry_media(
                     if let Some(gif) = out.items.pop() {
                         debug!(path = %gif.path.display(), "single-media mode: GIF cover dropped, trying next candidate");
                         entry_bytes = entry_bytes.saturating_sub(gif.size);
+                        state.media_budget.release_committed(gif.size);
                         let _ = tokio::fs::remove_file(&gif.path).await;
                     }
                 }
@@ -1973,6 +2002,27 @@ mod tests {
             .expect("after rescan only the committed 3 MB remains");
         assert_eq!(after_release.granted(), 7 * MB);
         drop(after_release);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn media_budget_release_committed_subtracts_usage() {
+        let dir = std::env::temp_dir().join(format!("tgsrssr_budget_rel_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        const MB: u64 = 1024 * 1024;
+        let budget = MediaBudget::new();
+        let mut r = budget.reserve(&dir, 10 * MB, 6 * MB).await.expect("fits");
+        r.commit(4 * MB);
+        drop(r);
+
+        budget.release_committed(3 * MB);
+        let next = budget
+            .reserve(&dir, 10 * MB, 8 * MB)
+            .await
+            .expect("1 MB used leaves 9 MB free");
+        assert_eq!(next.granted(), 8 * MB);
+        drop(next);
 
         std::fs::remove_dir_all(&dir).ok();
     }

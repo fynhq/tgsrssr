@@ -164,6 +164,9 @@ pub struct MediaEnrich {
     pub referer: Option<&'static str>,
     pub upgrade_image_url: fn(&str) -> String,
     pub enrich_video_url: PlatformMediaEnrichFn,
+    pub video_owner_mid: Option<fn(&str) -> Option<String>>,
+    pub is_placeholder_image: Option<fn(&str) -> bool>,
+    pub is_video_link: Option<fn(&str) -> bool>,
 }
 
 pub struct PlatformDef {
@@ -178,6 +181,33 @@ pub struct PlatformDef {
     pub fetch: PlatformFetchFn,
     pub self_source: Option<PlatformSelfSourceFn>,
     pub media_enrich: Option<&'static MediaEnrich>,
+    pub strip_card_text: Option<fn(&str) -> Option<String>>,
+}
+
+pub fn is_platform_video_link(href: &str) -> bool {
+    PLATFORMS
+        .iter()
+        .filter_map(|p| p.media_enrich)
+        .filter_map(|e| e.is_video_link)
+        .any(|f| f(href))
+}
+
+pub fn strip_platform_card_text(text: &str) -> Option<String> {
+    PLATFORMS
+        .iter()
+        .filter_map(|p| p.strip_card_text)
+        .find_map(|f| f(text))
+}
+
+// Shared ctime timestamp parser ("Fri Sep 25 20:09:08 +0800 2026"); `%a` mismatches fall back to dropping the weekday token.
+pub(crate) fn parse_ctime_timestamp(s: &str) -> Option<jiff::Timestamp> {
+    if let Ok(dt) = jiff::ZonedDateTime::strptime("%a %b %d %H:%M:%S %z %Y", s) {
+        return Some(dt.timestamp());
+    }
+    let (_, rest) = s.split_once(' ')?;
+    jiff::ZonedDateTime::strptime("%b %d %H:%M:%S %z %Y", rest)
+        .ok()
+        .map(|dt| dt.timestamp())
 }
 
 pub const PLATFORMS: &[PlatformDef] = &[
@@ -195,6 +225,7 @@ pub const PLATFORMS: &[PlatformDef] = &[
         fetch: |state, url, opts| Box::pin(weibo::fetch_by_url(state, url, opts)),
         self_source: None,
         media_enrich: Some(&weibo::MEDIA_ENRICH),
+        strip_card_text: Some(weibo::strip_video_card_text),
     },
     PlatformDef {
         id: "x",
@@ -211,6 +242,7 @@ pub const PLATFORMS: &[PlatformDef] = &[
         fetch: |state, url, opts| Box::pin(x::fetch_by_url(state, url, opts)),
         self_source: None,
         media_enrich: None,
+        strip_card_text: None,
     },
     PlatformDef {
         id: "telegram",
@@ -229,6 +261,7 @@ pub const PLATFORMS: &[PlatformDef] = &[
             Box::pin(telegram::is_self_source(state, chat_id, url))
         }),
         media_enrich: None,
+        strip_card_text: None,
     },
 ];
 

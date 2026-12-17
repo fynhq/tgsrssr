@@ -145,12 +145,15 @@ pub async fn fetch_by_url(
     fetch_telegram_channel(state, &channel, opts.lang).await
 }
 
+const TELEGRAM_PAGE_MIN_BYTES: usize = 4096;
+
 pub async fn fetch_telegram_channel(
     state: &AppState,
     channel: &str,
     lang: Lang,
 ) -> anyhow::Result<crate::fetcher::FetchResult> {
     const MAX_PAGES: usize = 3;
+    let mut first_page_bytes = 0usize;
     let base_url = format!("https://t.me/s/{}", channel);
     let mut entries: Vec<Entry> = Vec::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -221,6 +224,9 @@ pub async fn fetch_telegram_channel(
             }
         };
         let html = String::from_utf8_lossy(&body_buf).into_owned();
+        if page == 0 {
+            first_page_bytes = body_buf.len();
+        }
 
         if feed_title.is_none() {
             feed_title = extract_channel_title(&html).or_else(|| {
@@ -267,12 +273,18 @@ pub async fn fetch_telegram_channel(
 
     crate::platforms::sort_entries_newest_first(&mut entries);
 
-    // Zero entries with message blocks signal a structure change; warn here, stale-zero guard catches silent feed death.
+    // Zero entries with message blocks signal a structure change; stale-zero guard catches silent feed death.
     if entries.is_empty() && total_blocks > 0 {
         tracing::warn!(
             channel = %channel,
             posts = total_blocks,
             "telegram preview has message blocks but zero entries extracted (page structure may have changed)"
+        );
+    } else if entries.is_empty() && first_page_bytes >= TELEGRAM_PAGE_MIN_BYTES {
+        tracing::warn!(
+            channel = %channel,
+            bytes = first_page_bytes,
+            "telegram preview page had no message blocks (page structure may have changed)"
         );
     }
 

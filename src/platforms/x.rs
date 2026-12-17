@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use feed_rs::model::Entry;
-use jiff::{Timestamp, ZonedDateTime};
+use jiff::Timestamp;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -218,6 +218,27 @@ async fn obtain_ct0(state: &AppState, auth_token: &str) -> anyhow::Result<String
         }
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(crate::platforms::rate_limited("X", status.as_u16()));
+        }
+        if status == reqwest::StatusCode::OK {
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if content_type.contains("html") {
+                let body = crate::fetcher::read_body_capped(resp, "x login page probe")
+                    .await
+                    .unwrap_or_default();
+                let text = String::from_utf8_lossy(&body).to_ascii_lowercase();
+                if text.contains("auth_token") || text.contains("login") || text.contains("log in")
+                {
+                    return Err(crate::platforms::auth_expired(
+                        "X",
+                        "login page returned without ct0",
+                    ));
+                }
+            }
         }
         anyhow::bail!(
             "X ct0 unavailable (HTTP {}); response shape may have changed",
@@ -635,7 +656,7 @@ async fn fetch_user_tweets(
             variables["cursor"] = Value::String(c.clone());
         }
 
-        let json = gql_request(
+        let json = match gql_request(
             state,
             auth_token,
             ct0,
@@ -645,7 +666,19 @@ async fn fetch_user_tweets(
                 ("features", FEATURES_FEED.to_string()),
             ],
         )
-        .await?;
+        .await
+        {
+            Ok(json) => json,
+            Err(e) if pages_fetched > 0 => {
+                tracing::warn!(
+                    page = pages_fetched,
+                    error = %e,
+                    "X timeline page fetch failed; returning the pages already collected"
+                );
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         pages_fetched += 1;
 
         let mut instructions =
@@ -1318,9 +1351,7 @@ fn tweet_text_to_html(text: &str) -> String {
 }
 
 fn parse_twitter_time(s: &str) -> Option<Timestamp> {
-    ZonedDateTime::strptime("%a %b %d %H:%M:%S %z %Y", s)
-        .ok()
-        .map(|z| z.timestamp())
+    super::parse_ctime_timestamp(s)
 }
 
 #[cfg(test)]

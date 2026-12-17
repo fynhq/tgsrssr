@@ -39,8 +39,6 @@ static RE_NON_RENDERED_BLOCK: LazyLock<regex::Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
-static RE_WEIBO_VIDEO_CARD_TEXT: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"[\w\u4e00-\u9fff]+的微博视频").unwrap());
 pub static RE_BR: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)<br\s*/?>").unwrap());
 pub static RE_BLOCK_CLOSE: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -107,11 +105,13 @@ fn normalize_bare_url(raw: &str) -> Option<(String, String)> {
     Some((candidate, raw.to_string()))
 }
 
+const MAX_LINKS_PER_BODY: usize = 2000;
+
 fn linkify_bare_urls(text: &str, links: &mut Vec<(String, String)>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
     for m in RE_BARE_URL.find_iter(text) {
-        if !bare_url_can_start(text, m.start()) {
+        if !bare_url_can_start(text, m.start()) || links.len() >= MAX_LINKS_PER_BODY {
             continue;
         }
         let raw = m.as_str();
@@ -570,9 +570,6 @@ pub fn html_to_plain(html: &str) -> String {
 
 pub fn is_media_href(href: &str) -> bool {
     let lower = href.to_lowercase();
-    if lower.contains("video.weibo.com") || lower.contains("weibo.com/tv/") {
-        return true;
-    }
     let path = lower.split('?').next().unwrap_or(&lower);
     const MEDIA_EXT: [&str; 9] = [
         ".mp4", ".mov", ".webm", ".m4v", ".jpg", ".jpeg", ".png", ".gif", ".webp",
@@ -582,12 +579,9 @@ pub fn is_media_href(href: &str) -> bool {
 
 pub(crate) fn is_video_href(href: &str) -> bool {
     let lower = href.to_lowercase();
-    if lower.contains("video.weibo.com") || lower.contains("weibo.com/tv/") {
-        return true;
-    }
     let path = lower.split('?').next().unwrap_or(&lower);
     const VIDEO_EXT: [&str; 4] = [".mp4", ".mov", ".webm", ".m4v"];
-    VIDEO_EXT.iter().any(|e| path.ends_with(e))
+    VIDEO_EXT.iter().any(|e| path.ends_with(e)) || crate::platforms::is_platform_video_link(href)
 }
 
 pub fn html_to_telegram_html(html: &str) -> String {
@@ -652,6 +646,11 @@ pub(crate) fn html_to_telegram_html_with(html: &str, table_mode: TableMode) -> S
         let text = crate::htmltext::decode_entities(&strip_tags(&inner));
         let text = text.trim().to_string();
         let idx = links.len();
+        if idx >= MAX_LINKS_PER_BODY {
+            buf.push_str(&crate::htmltext::escape_html(&text));
+            last = whole.end();
+            continue;
+        }
         links.push((href, text));
         buf.push_str(&format!("\u{FFFC}{}\u{FFFC}", idx));
         last = whole.end();
@@ -659,7 +658,9 @@ pub(crate) fn html_to_telegram_html_with(html: &str, table_mode: TableMode) -> S
     buf.push_str(&s[last..]);
 
     let mut buf: Cow<'_, str> = Cow::Owned(buf);
-    replace_cow!(buf, RE_WEIBO_VIDEO_CARD_TEXT, "");
+    if let Some(cleaned) = crate::platforms::strip_platform_card_text(&buf) {
+        buf = Cow::Owned(cleaned);
+    }
 
     let mut tables: Vec<String> = Vec::new();
     if table_mode == TableMode::Rich {
@@ -704,12 +705,28 @@ pub(crate) fn html_to_telegram_html_with(html: &str, table_mode: TableMode) -> S
 }
 
 fn resolve_link_tokens(html: &str, links: &[(String, String)]) -> String {
-    let mut out = html.to_string();
-    for (i, (href, text)) in links.iter().enumerate() {
-        let token = format!("\u{FFFC}{}\u{FFFC}", i);
-        if !out.contains(&token) {
+    if !html.contains('\u{FFFC}') {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(pos) = rest.find('\u{FFFC}') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + '\u{FFFC}'.len_utf8()..];
+        let Some(end_rel) = after.find('\u{FFFC}') else {
+            out.push_str(&rest[pos..]);
+            return out;
+        };
+        let parsed = after[..end_rel]
+            .parse::<usize>()
+            .ok()
+            .filter(|i| *i < links.len());
+        let Some(i) = parsed else {
+            out.push('\u{FFFC}');
+            rest = after;
             continue;
-        }
+        };
+        let (href, text) = &links[i];
         let replacement = if text.is_empty() {
             String::new()
         } else if href.is_empty() || !crate::htmltext::is_safe_href(href) {
@@ -722,8 +739,10 @@ fn resolve_link_tokens(html: &str, links: &[(String, String)]) -> String {
                 crate::htmltext::escape_html(text)
             )
         };
-        out = out.replace(&token, &replacement);
+        out.push_str(&replacement);
+        rest = &after[end_rel + '\u{FFFC}'.len_utf8()..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -1317,5 +1336,25 @@ mod tests {
             "http://user:pw@[::1]:8080/feed"
         );
         assert_eq!(normalize_plain_feed_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn links_beyond_the_per_body_cap_fall_back_to_plain_text() {
+        let mut html = String::new();
+        for i in 0..(MAX_LINKS_PER_BODY + 25) {
+            html.push_str(&format!("<a href=\"https://example.com/{i}\">t{i}</a> "));
+        }
+        let out = html_to_telegram_html(&html);
+        assert!(out.contains(">t0</a>"), "first anchor must stay linked");
+        let last = MAX_LINKS_PER_BODY + 24;
+        assert!(
+            !out.contains(&format!("https://example.com/{last}")),
+            "overflow anchor href must be dropped"
+        );
+        assert!(
+            out.contains(&format!("t{last}")),
+            "overflow anchor text must survive"
+        );
+        assert_eq!(out.matches("<a href=").count(), MAX_LINKS_PER_BODY);
     }
 }

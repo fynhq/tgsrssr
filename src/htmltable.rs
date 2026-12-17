@@ -185,6 +185,7 @@ fn render_rich_table(table_html: &str) -> Option<String> {
         out.push_str(&caption);
         out.push_str("</caption>");
     }
+    let row_count = rows.len();
     for row in rows {
         out.push_str("<tr>");
         for cell in row {
@@ -195,7 +196,10 @@ fn render_rich_table(table_html: &str) -> Option<String> {
                 out.push_str(&format!(" colspan=\"{}\"", cell.colspan));
             }
             if let Some(rowspan) = cell.rowspan {
-                out.push_str(&format!(" rowspan=\"{rowspan}\""));
+                let rowspan = rowspan.min(row_count);
+                if rowspan > 1 {
+                    out.push_str(&format!(" rowspan=\"{rowspan}\""));
+                }
             }
             if let Some(align) = &cell.align {
                 out.push_str(&format!(" align=\"{align}\""));
