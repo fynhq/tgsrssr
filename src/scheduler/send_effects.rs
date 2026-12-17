@@ -320,6 +320,7 @@ mod tests {
     fn outcome() -> push::SendOutcome {
         push::SendOutcome {
             media_failed: false,
+            poll_failed: false,
             entry_link: None,
             delivered_tg_link: None,
             delivered_message_id: None,

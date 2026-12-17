@@ -337,7 +337,8 @@ fn parse_id_list(key: &str) -> Vec<i64> {
             continue;
         }
         match s.parse::<i64>() {
-            Ok(id) => ids.push(id),
+            Ok(id) if id > 0 => ids.push(id),
+            Ok(_) => eprintln!("WARNING: {} contains non-positive id '{}', skipped", key, s),
             Err(_) => eprintln!("WARNING: {} contains invalid id '{}', skipped", key, s),
         }
     }

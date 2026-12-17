@@ -5,6 +5,56 @@ use vaegram::raw::{base, functions, types};
 use vaegram::types::{InputRichMessage, Message, Upload};
 use vaegram::Client;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RichSendStage {
+    Prepare,
+    Send,
+}
+
+#[derive(Debug)]
+pub struct RichSendError {
+    stage: RichSendStage,
+    source: anyhow::Error,
+}
+
+impl RichSendError {
+    pub fn prepare(source: anyhow::Error) -> Self {
+        Self {
+            stage: RichSendStage::Prepare,
+            source,
+        }
+    }
+
+    pub fn send(source: anyhow::Error) -> Self {
+        Self {
+            stage: RichSendStage::Send,
+            source,
+        }
+    }
+
+    pub fn stage(&self) -> RichSendStage {
+        self.stage
+    }
+
+    pub fn source(&self) -> &anyhow::Error {
+        &self.source
+    }
+
+    // A failure before messages.SendMessage is always undelivered, even when the inner error class is ambiguous.
+    pub fn is_ambiguous_failure(&self) -> bool {
+        self.stage == RichSendStage::Send
+            && crate::sendpolicy::is_ambiguous_send_error(&self.source)
+    }
+}
+
+impl std::fmt::Display for RichSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for RichSendError {}
+
 static RICH_UNSUPPORTED_UNTIL_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -118,7 +168,10 @@ fn mime_for_name(name: &str, kind: RichMediaKind) -> &'static str {
 }
 
 async fn upload_rich_file(bot: &Client, path: &Path) -> anyhow::Result<base::InputFile> {
-    let uploaded = bot.upload_file(Upload::Path(path)).await?;
+    let file = tokio::fs::File::open(path).await?;
+    let size = file.metadata().await?.len();
+    let name = crate::media::logical_file_name(path);
+    let uploaded = bot.upload_stream(file, size, &name).await?;
     Ok(uploaded.into_raw())
 }
 
@@ -255,21 +308,31 @@ pub async fn send_rich_message(
     chat_id: i64,
     html: String,
     media: Vec<RichMedia>,
-) -> anyhow::Result<Message> {
+) -> Result<Message, RichSendError> {
     if html.trim().is_empty() && media.is_empty() {
-        anyhow::bail!("empty rich message");
+        return Err(RichSendError::prepare(anyhow::anyhow!(
+            "empty rich message"
+        )));
     }
     if media.is_empty() {
         let sent = bot
             .send_rich_message(chat_id, InputRichMessage::html(html))
-            .await?;
+            .await
+            .map_err(|e| RichSendError::send(anyhow::Error::new(e)))?;
         return Ok(sent);
     }
 
-    let peer = bot.resolve_peer(chat_id).await?;
+    let peer = bot
+        .resolve_peer(chat_id)
+        .await
+        .map_err(|e| RichSendError::prepare(anyhow::Error::new(e)))?;
     let mut files = Vec::with_capacity(media.len());
     for item in &media {
-        files.push(build_rich_file(bot, &peer, item).await?);
+        files.push(
+            build_rich_file(bot, &peer, item)
+                .await
+                .map_err(RichSendError::prepare)?,
+        );
     }
     let rich = types::InputRichMessageHTML {
         rtl: false,
@@ -301,9 +364,13 @@ pub async fn send_rich_message(
         suggested_post: None,
         rich_message: Some(base::InputRichMessage::InputRichMessageHTML(Box::new(rich))),
     };
-    let updates = bot.invoke(&request).await?;
+    let updates = bot
+        .invoke(&request)
+        .await
+        .map_err(|e| RichSendError::send(anyhow::Error::new(e)))?;
     let sent = types::Message::new(0, vaegram::utils::get_peer(chat_id), 0, String::new());
-    let message = Message::from_updates(bot, updates, sent)?;
+    let message = Message::from_updates(bot, updates, sent)
+        .map_err(|e| RichSendError::send(anyhow::Error::new(e)))?;
     Ok(message)
 }
 
@@ -352,5 +419,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("empty rich message"));
+        assert!(!err.is_ambiguous_failure());
+        assert_eq!(err.stage(), RichSendStage::Prepare);
+    }
+
+    #[test]
+    fn prepare_stage_timeout_is_not_ambiguous_but_send_stage_is() {
+        let timeout = || anyhow::Error::new(vaegram::Error::Timeout);
+        assert!(!RichSendError::prepare(timeout()).is_ambiguous_failure());
+        assert!(RichSendError::send(timeout()).is_ambiguous_failure());
+        let fatal = || {
+            anyhow::Error::new(vaegram::Error::Rpc(vaegram::RpcError::new(
+                400,
+                "PEER_ID_INVALID",
+                None,
+            )))
+        };
+        assert!(!RichSendError::send(fatal()).is_ambiguous_failure());
+        assert!(!RichSendError::prepare(fatal()).is_ambiguous_failure());
     }
 }

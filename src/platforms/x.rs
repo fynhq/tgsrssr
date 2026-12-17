@@ -63,6 +63,13 @@ pub fn parse_screen_name(url: &str) -> Option<String> {
         "signup",
         "logout",
         "hashtag",
+        "intent",
+        "share",
+        "lists",
+        "bookmarks",
+        "verified",
+        "tos",
+        "privacy",
     ];
     let name_lower = name.to_ascii_lowercase();
     if RESERVED.contains(&name_lower.as_str()) {
@@ -509,7 +516,7 @@ async fn gql_request_once(
     if status == reqwest::StatusCode::FORBIDDEN {
         let body = crate::fetcher::read_body_capped(resp, "X API 403 body")
             .await
-            .unwrap_or_default();
+            .map_err(|e| anyhow::anyhow!("X API 403 body read failed: {:#}", e))?;
         let text = String::from_utf8_lossy(&body);
         if is_stale_ct0_response(&text) {
             return Err(anyhow::Error::new(StaleCt0Error));
@@ -1356,6 +1363,12 @@ mod tests {
         assert_eq!(parse_screen_name("https://x.com/search?q=test"), None);
         assert_eq!(parse_screen_name("https://x.com/i/flow/login"), None);
         assert_eq!(parse_screen_name("https://x.com/settings"), None);
+        assert_eq!(
+            parse_screen_name("https://x.com/intent/tweet?text=hi"),
+            None
+        );
+        assert_eq!(parse_screen_name("https://x.com/share"), None);
+        assert_eq!(parse_screen_name("https://x.com/lists"), None);
         assert_eq!(parse_screen_name("https://example.com/elonmusk"), None);
         assert_eq!(parse_screen_name("https://x.com/abcdefghijklmnop"), None);
     }

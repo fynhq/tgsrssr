@@ -90,10 +90,9 @@ async fn main() -> anyhow::Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let client = connect_bot(&cfg).await?;
+    let (client, bot_username) = establish_bot(&cfg).await?;
     let bot = client.clone();
     let probe_bot = client.clone();
-    let bot_username = wait_for_bot_api(&probe_bot).await?;
 
     let state = AppState::new(cfg.clone(), db_pool.clone(), bot_username)?;
 
@@ -209,6 +208,21 @@ async fn main() -> anyhow::Result<()> {
         );
     });
 
+    client.on_event(|event| match event {
+        vaegram::enums::ClientEvent::UpdatesDropped {
+            count,
+            unrecoverable,
+            ..
+        } => {
+            warn!(count, unrecoverable, "vaegram dropped queued updates");
+        }
+        vaegram::enums::ClientEvent::StorageFailed { error, .. } => {
+            let error = error.to_string();
+            warn!(%error, "vaegram session storage failed");
+        }
+        other => tracing::debug!(?other, "vaegram client event"),
+    });
+
     let run = client.run();
     tokio::pin!(run);
     let mut run_failure: Option<vaegram::Error> = None;
@@ -250,7 +264,9 @@ fn parse_bot_proxy(raw: Option<&str>) -> anyhow::Result<Option<vaegram::connecti
     Ok(Some(proxy))
 }
 
-fn client_builder(cfg: &Config) -> anyhow::Result<vaegram::ClientBuilder> {
+fn session_location(
+    cfg: &Config,
+) -> anyhow::Result<(std::path::PathBuf, String, std::path::PathBuf)> {
     let session = &cfg.session_path;
     let workdir = session
         .parent()
@@ -261,6 +277,12 @@ fn client_builder(cfg: &Config) -> anyhow::Result<vaegram::ClientBuilder> {
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("TG_SESSION_PATH must name a session file"))?;
+    let file = workdir.join(format!("{name}.session"));
+    Ok((workdir.to_path_buf(), name.to_string(), file))
+}
+
+fn client_builder(cfg: &Config) -> anyhow::Result<vaegram::ClientBuilder> {
+    let (workdir, name, _) = session_location(cfg)?;
     let mut builder = vaegram::Client::builder(name, cfg.tg_api_id, cfg.tg_api_hash.clone())
         .bot_token(cfg.token.clone())
         .workdir(workdir)
@@ -278,6 +300,40 @@ async fn get_me_probe(bot: &Client) -> vaegram::Result<vaegram::types::User> {
     match tokio::time::timeout(std::time::Duration::from_secs(15), bot.get_me()).await {
         Ok(result) => result,
         Err(_) => Err(vaegram::Error::Timeout),
+    }
+}
+
+async fn establish_bot(cfg: &Config) -> anyhow::Result<(Client, String)> {
+    let client = connect_bot(cfg).await?;
+    match wait_for_bot_api(&client).await {
+        Ok(username) => Ok((client, username)),
+        Err(e) if e.downcast_ref::<SessionRejected>().is_some() => {
+            warn!(
+                error = %e,
+                "stored Telegram session was rejected; re-logging in once with BOT_TOKEN"
+            );
+            client.close().await;
+            let (_, _, path) = session_location(cfg)?;
+            if discard_session_file(&path)? {
+                warn!(session = %path.display(), "removed rejected Telegram session file");
+            }
+            let client = connect_bot(cfg).await?;
+            let username = wait_for_bot_api(&client).await?;
+            Ok((client, username))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn discard_session_file(path: &std::path::Path) -> anyhow::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => anyhow::bail!(
+            "failed to remove rejected Telegram session file {}: {}",
+            path.display(),
+            e
+        ),
     }
 }
 
@@ -423,22 +479,25 @@ async fn handle_message(bot: Client, msg: Message, state: AppState) -> ResponseR
         }
     }
 
+    if should_implicit_find(
+        state.config.is_allowed(user_id),
+        crate::ui::is_private_chat(&msg.chat),
+        is_channel_forward,
+    ) {
+        let lang = commands::user_lang(&state, user_id, Some(&msg)).await;
+        return commands::handle_find(&bot, &msg, &state, "", lang).await;
+    }
+
     match Command::parse(text, &state.bot_username) {
         Ok(cmd) => commands::handle_command(bot, msg, cmd, state).await,
-        Err(_) => {
-            if state.config.is_allowed(user_id)
-                && crate::ui::is_private_chat(&msg.chat)
-                && matches!(
-                    msg.forward_origin.as_deref(),
-                    Some(vaegram::types::MessageOrigin::Channel { .. })
-                )
-            {
-                let lang = commands::user_lang(&state, user_id, Some(&msg)).await;
-                return commands::handle_find(&bot, &msg, &state, "", lang).await;
-            }
-            Ok(())
-        }
+        Err(_) => Ok(()),
     }
+}
+
+// An allowed private chat forwarding a channel post always means "find the source", even if the
+// forwarded text happens to look like a bot command.
+fn should_implicit_find(allowed: bool, private_chat: bool, channel_forward: bool) -> bool {
+    allowed && private_chat && channel_forward
 }
 
 async fn handle_callback_query(
@@ -458,6 +517,21 @@ async fn handle_my_chat_member_update(
 
 const STARTUP_RETRY_MAX_SECS: u64 = 30;
 
+#[derive(Debug)]
+struct SessionRejected(String);
+
+impl std::fmt::Display for SessionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Telegram rejected the bot session (unauthorized): {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SessionRejected {}
+
 fn startup_retry_delay(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_secs((2 * attempt as u64).min(STARTUP_RETRY_MAX_SECS))
 }
@@ -473,7 +547,7 @@ async fn wait_for_bot_api(bot: &Client) -> anyhow::Result<String> {
                 return Ok(username);
             }
             Err(e) if e.is_unauthorized() => {
-                anyhow::bail!("Telegram rejected the bot session (unauthorized): {}", e);
+                return Err(anyhow::Error::new(SessionRejected(e.to_string())));
             }
             Err(e) => {
                 let delay = startup_retry_delay(attempt);
@@ -562,8 +636,8 @@ async fn register_pending_ops_sweep_job(
                     ops.remove(key);
                 }
                 drop(ops);
-                for ((chat_id, user_id), op) in expired {
-                    let lang = langpref::resolve_lang(&state, user_id, None).await;
+                for ((chat_id, _user_id), op) in expired {
+                    let lang = op.lang();
                     crate::commands::retire_prompt(
                         &bot,
                         chat_id,
@@ -750,5 +824,23 @@ mod tests {
         }
         assert!(parse_bot_proxy(None).unwrap().is_none());
         assert!(parse_bot_proxy(Some("ftp://127.0.0.1:21")).is_err());
+    }
+
+    #[test]
+    fn discard_session_file_removes_existing_and_ignores_missing() {
+        let path =
+            std::env::temp_dir().join(format!("tgsrssr_discard_{}.session", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"secret").unwrap();
+        assert!(discard_session_file(&path).unwrap());
+        assert!(!path.exists());
+        assert!(!discard_session_file(&path).unwrap());
+    }
+
+    #[test]
+    fn implicit_find_requires_allowed_private_channel_forward() {
+        assert!(should_implicit_find(true, true, true));
+        assert!(!should_implicit_find(false, true, true));
+        assert!(!should_implicit_find(true, false, true));
+        assert!(!should_implicit_find(true, true, false));
     }
 }

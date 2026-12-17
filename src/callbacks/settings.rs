@@ -440,7 +440,7 @@ async fn load_feed_ctx(
     match db::get_effective_config(&state.db, &sub.chat_id, &sub.feed_url).await {
         Ok(cfg) => Ok(Some((sub, cfg))),
         Err(e) => {
-            deliver_error_page(bot, target, lang, &format!("{}", e)).await?;
+            deliver_error_page(bot, target, lang, &format!("{:#}", e)).await?;
             Ok(None)
         }
     }

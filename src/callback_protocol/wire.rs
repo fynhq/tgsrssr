@@ -230,6 +230,34 @@ mod tests {
     }
 
     #[test]
+    fn longest_pages_stay_within_telegram_callback_limit() {
+        let chat_id = "-1001234567890123";
+        let max = usize::from(u16::MAX);
+        for raw in [
+            channel(chat_id, max, max),
+            unsub_page(chat_id, max, max, max),
+            unsub_all_ask(chat_id, max, max, max),
+            unsub_all(chat_id, max, max, max),
+            resume_all(chat_id, max, max),
+            config(chat_id, max, max),
+            config_page(CallbackOp::ConfigInterval, chat_id, max, max),
+            source(1, max, max),
+            source_action(CallbackOp::SourcePause, 1, max, max),
+        ] {
+            assert!(
+                raw.len() <= 64,
+                "callback data too long ({}): {raw}",
+                raw.len()
+            );
+            let parsed = CallbackData::parse(&raw).expect("parses");
+            let preserved = parsed.args.page == max
+                || parsed.args.ch_page == max
+                || parsed.args.chlist_page == max;
+            assert!(preserved, "page args were truncated: {raw}");
+        }
+    }
+
+    #[test]
     fn op_prefix_matches_the_constructor_op() {
         assert_eq!(op_prefix(CallbackOp::ConfigIntervalValue), "c|cfgiv");
         assert_eq!(op_prefix(CallbackOp::SourceIntervalValue), "c|srcfi");

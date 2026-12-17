@@ -281,6 +281,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
                                 platform: platform_id,
                                 prompt_msg_id,
                                 panel_msg_id,
+                                lang,
                                 created_at: std::time::Instant::now(),
                             }
                         }).await?;

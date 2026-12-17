@@ -24,6 +24,7 @@ pub enum SendFailureClass {
     HtmlParse,
     Retryable,
     Ambiguous,
+    Auth,
     Fatal,
 }
 
@@ -60,7 +61,10 @@ fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
             if rpc.flood_wait().is_some() {
                 return Flood;
             }
-            if rpc.code == 401 || rpc.code == 403 {
+            if rpc.code == 401 {
+                return Auth;
+            }
+            if rpc.code == 403 {
                 return Fatal;
             }
             if (500..=599).contains(&rpc.code) {
@@ -108,6 +112,10 @@ fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
     }
 }
 
+pub fn classify_vaegram_error(err: &vaegram::Error) -> SendFailureClass {
+    classify_vaegram(err)
+}
+
 pub fn classify_send_error(err: &anyhow::Error) -> SendFailureClass {
     if let Some(e) = vaegram_error(err) {
         return classify_vaegram(e);
@@ -131,6 +139,11 @@ pub fn is_ambiguous_send_error(err: &anyhow::Error) -> bool {
 // Only deterministic send rejections count toward auto-disabling a source; transient/ambiguous failures rely on outbox retries.
 pub fn counts_toward_send_disable(err: &anyhow::Error) -> bool {
     classify_send_error(err) == SendFailureClass::Fatal
+}
+
+// Bot-level auth rejection (revoked session or token) must not be attributed to a source.
+pub fn is_auth_error(err: &anyhow::Error) -> bool {
+    classify_send_error(err) == SendFailureClass::Auth
 }
 
 pub fn is_forbidden_error(err: &anyhow::Error) -> bool {
@@ -330,8 +343,8 @@ mod tests {
 
     use super::{
         classify_send_error, counts_toward_send_disable, flood_wait_secs, is_ambiguous_send_error,
-        is_forbidden_error, is_message_too_long, pace, SendFailureClass, SendRetryAction,
-        SendRetryPolicy, SendRetryState,
+        is_auth_error, is_forbidden_error, is_message_too_long, pace, SendFailureClass,
+        SendRetryAction, SendRetryPolicy, SendRetryState,
     };
     use vaegram::{Error, RpcError};
 
@@ -357,7 +370,7 @@ mod tests {
             (rpc(400, "MESSAGE_TOO_LONG", None), Fatal),
             (rpc(400, "PEER_ID_INVALID", None), Fatal),
             (rpc(403, "CHAT_WRITE_FORBIDDEN", None), Fatal),
-            (rpc(401, "AUTH_KEY_UNREGISTERED", None), Fatal),
+            (rpc(401, "AUTH_KEY_UNREGISTERED", None), Auth),
             (rpc(500, "INTERNAL", None), Ambiguous),
             (anyhow::Error::new(Error::Timeout), Ambiguous),
             (anyhow::Error::new(Error::Disconnected), Ambiguous),
@@ -409,6 +422,16 @@ mod tests {
         )));
         assert!(!is_message_too_long(&rpc(400, "ENTITIES_TOO_LONG", None)));
         assert!(!is_message_too_long(&rpc(400, "PEER_ID_INVALID", None)));
+    }
+
+    #[test]
+    fn auth_rejections_are_typed_separately() {
+        let auth = rpc(401, "AUTH_KEY_UNREGISTERED", None);
+        assert!(is_auth_error(&auth));
+        assert!(!counts_toward_send_disable(&auth));
+        assert!(!is_auth_error(&rpc(403, "CHAT_WRITE_FORBIDDEN", None)));
+        assert!(!is_auth_error(&rpc(400, "PEER_ID_INVALID", None)));
+        assert!(!is_auth_error(&anyhow::Error::new(Error::Timeout)));
     }
 
     #[test]
@@ -507,7 +530,6 @@ mod tests {
             rpc(400, "PEER_ID_INVALID", None),
             rpc(403, "CHAT_WRITE_FORBIDDEN", None),
             rpc(400, "MESSAGE_TOO_LONG", None),
-            rpc(401, "AUTH_KEY_UNREGISTERED", None),
             io_err(std::io::ErrorKind::NotFound),
         ] {
             assert!(counts_toward_send_disable(&err), "{err:#}");
@@ -520,6 +542,7 @@ mod tests {
             rpc(400, "ENTITY_BOUNDS_INVALID", None),
             rpc(400, "PHOTO_INVALID_DIMENSIONS", None),
             anyhow::Error::new(Error::Timeout),
+            rpc(401, "AUTH_KEY_UNREGISTERED", None),
         ] {
             assert!(!counts_toward_send_disable(&err), "{err:#}");
         }

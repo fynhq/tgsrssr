@@ -169,7 +169,7 @@ pub async fn fetch_weibo_user(
     if status == reqwest::StatusCode::FORBIDDEN {
         let body = crate::fetcher::read_body_capped(resp, "weibo 403 body")
             .await
-            .unwrap_or_default();
+            .map_err(|e| anyhow::anyhow!("weibo 403 body read failed: {:#}", e))?;
         let text = String::from_utf8_lossy(&body);
         if text.contains("登录")
             || text.contains("验证")
@@ -209,7 +209,7 @@ pub async fn fetch_weibo_user(
 
     let data = &json["data"];
 
-    let screen_name = data["userInfo"]["screen_name"]
+    let screen_name: Option<String> = data["userInfo"]["screen_name"]
         .as_str()
         .or_else(|| {
             data["cards"].as_array()?.iter().find_map(|c| {
@@ -218,8 +218,8 @@ pub async fn fetch_weibo_user(
                     .flatten()
             })
         })
-        .unwrap_or("weibo")
-        .to_string();
+        .map(str::to_string);
+    let author_name = screen_name.as_deref().unwrap_or("weibo");
 
     let cards_value = &data["cards"];
     let cards = cards_value.as_array().cloned().unwrap_or_default();
@@ -301,7 +301,7 @@ pub async fn fetch_weibo_user(
         match mblog_to_entry(
             &mblog,
             uid,
-            &screen_name,
+            author_name,
             full_text.as_deref(),
             rt_full_text.as_deref(),
             vote_obj.as_ref(),
@@ -337,7 +337,7 @@ pub async fn fetch_weibo_user(
         );
     }
 
-    let mut result = crate::fetcher::FetchResult::platform(Some(screen_name), entries);
+    let mut result = crate::fetcher::FetchResult::platform(screen_name, entries);
     result.metas = metas;
     Ok(result)
 }
@@ -973,6 +973,16 @@ fn render_md_inline(text: &str) -> String {
         })
         .to_string();
 
+    // Anchors are extracted after inline code spans so code content stays literal text.
+    let mut anchors: Vec<String> = Vec::new();
+    let s = RE_MD_ANCHOR
+        .replace_all(&s, |caps: &regex::Captures| {
+            let idx = anchors.len();
+            anchors.push(crate::fetcher::html_to_telegram_html(&caps[0]));
+            format!("\u{FFFE}A{}\u{FFFE}", idx)
+        })
+        .to_string();
+
     let mut links: Vec<(String, String)> = Vec::new();
     let s = RE_MD_LINK
         .replace_all(&s, |caps: &regex::Captures| {
@@ -1030,40 +1040,21 @@ fn render_md_inline(text: &str) -> String {
             "weibo markdown: dropped empty-label/empty-url links (URLs not rendered)"
         );
     }
+    for (i, anchor) in anchors.iter().enumerate() {
+        s = s.replace(&format!("\u{FFFE}A{}\u{FFFE}", i), anchor);
+    }
 
     s
 }
 
-fn extract_md_anchors(text: &str) -> (String, Vec<String>) {
-    let mut anchors: Vec<String> = Vec::new();
-    let text = RE_MD_ANCHOR
-        .replace_all(text, |caps: &regex::Captures| {
-            let idx = anchors.len();
-            anchors.push(crate::fetcher::html_to_telegram_html(&caps[0]));
-            format!("\u{FFFC}{}\u{FFFC}", idx)
-        })
-        .to_string();
-    (text, anchors)
-}
-
-fn restore_md_anchors(text: &str, anchors: &[String]) -> String {
-    let mut out = text.to_string();
-    for (i, anchor) in anchors.iter().enumerate() {
-        out = out.replace(&format!("\u{FFFC}{}\u{FFFC}", i), anchor);
-    }
-    out
-}
-
-// Inline rules only: retweet text is nested inside a blockquote, so no block constructs.
 fn render_weibo_inline(text: &str) -> String {
     let text = crate::fetcher::RE_BR.replace_all(text, "\n").to_string();
-    let (text, anchors) = extract_md_anchors(&text);
-    let rendered = text
-        .split('\n')
+    text.split('\n')
         .map(|line| render_md_inline(line.trim()))
         .collect::<Vec<_>>()
-        .join("\n");
-    restore_md_anchors(&rendered, &anchors).trim().to_string()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 fn render_weibo_markdown(text: &str) -> String {
@@ -1071,8 +1062,6 @@ fn render_weibo_markdown(text: &str) -> String {
     text.retain(|c| c != '\u{FFFC}' && c != '\u{FFFE}');
 
     let text = crate::fetcher::RE_BR.replace_all(&text, "\n").to_string();
-
-    let (text, anchors) = extract_md_anchors(&text);
 
     let mut out_lines: Vec<String> = Vec::new();
     let mut bq_lines: Vec<String> = Vec::new();
@@ -1184,7 +1173,7 @@ fn render_weibo_markdown(text: &str) -> String {
     }
     flush_bq(&mut out_lines, &mut bq_lines);
 
-    let result = restore_md_anchors(&out_lines.join("\n"), &anchors);
+    let result = out_lines.join("\n");
 
     let result = crate::fetcher::RE_BLANK_LINES
         .replace_all(&result, "\n\n")
@@ -2224,6 +2213,33 @@ mod tests {
         assert!(unsafe_out.contains("危险"), "out: {unsafe_out}");
         assert!(!unsafe_out.contains("javascript:"), "out: {unsafe_out}");
         assert!(!unsafe_out.contains("<a "), "out: {unsafe_out}");
+    }
+
+    #[test]
+    fn md_anchors_inside_code_stay_literal() {
+        let fenced = "```\n<a href=\"https://example.com\">x</a>\n```";
+        let out = render_weibo_markdown(fenced);
+        assert!(
+            out.contains(
+                "<pre><code>&lt;a href=\"https://example.com\"&gt;x&lt;/a&gt;</code></pre>"
+            ),
+            "out: {out}"
+        );
+        assert!(!out.contains('\u{FFFC}'), "placeholder leaked: {out}");
+
+        let inline = "看`<a href=\"https://example.com\">x</a>`结束";
+        let out = render_weibo_markdown(inline);
+        assert!(
+            out.contains("<code>&lt;a href=\"https://example.com\"&gt;x&lt;/a&gt;</code>"),
+            "out: {out}"
+        );
+        assert!(!out.contains("<code><a"), "anchor nested in code: {out}");
+
+        let retweet = render_weibo_inline("前<a href=\"https://example.com\">x</a>后");
+        assert!(
+            retweet.contains(r#"<a href="https://example.com">x</a>"#),
+            "out: {retweet}"
+        );
     }
 
     #[test]

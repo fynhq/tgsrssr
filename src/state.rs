@@ -45,12 +45,14 @@ pub enum PendingOp {
         panel_msg_id: i32,
         ch_page: usize,
         chlist_page: usize,
+        lang: crate::i18n::Lang,
         created_at: std::time::Instant,
     },
     SetCookie {
         platform: String,
         prompt_msg_id: i32,
         panel_msg_id: i32,
+        lang: crate::i18n::Lang,
         created_at: std::time::Instant,
     },
     SetFilterKeywords {
@@ -59,11 +61,20 @@ pub enum PendingOp {
         panel_msg_id: i32,
         ch_page: usize,
         chlist_page: usize,
+        lang: crate::i18n::Lang,
         created_at: std::time::Instant,
     },
 }
 
 impl PendingOp {
+    pub fn lang(&self) -> crate::i18n::Lang {
+        match self {
+            PendingOp::RenameSub { lang, .. }
+            | PendingOp::SetCookie { lang, .. }
+            | PendingOp::SetFilterKeywords { lang, .. } => *lang,
+        }
+    }
+
     pub fn prompt_msg_id(&self) -> i32 {
         match self {
             PendingOp::RenameSub { prompt_msg_id, .. } => *prompt_msg_id,

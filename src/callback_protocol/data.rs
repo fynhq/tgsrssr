@@ -209,7 +209,13 @@ impl<'a> CallbackData<'a> {
 
 fn parse_args<'a>(op: CallbackOp, args: &[&'a str]) -> CallbackArgs<'a> {
     let at = |i: usize| args.get(i).copied();
-    let page = |i: usize| at(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+    // Page numbers are bounded so forged callback data can never build buttons beyond Telegram's 64-byte limit.
+    let page = |i: usize| {
+        at(i)
+            .and_then(|s| s.parse::<u16>().ok())
+            .map(usize::from)
+            .unwrap_or(0)
+    };
     match op {
         CallbackOp::Channel => CallbackArgs {
             id: at(0),
@@ -288,6 +294,19 @@ fn parse_args<'a>(op: CallbackOp, args: &[&'a str]) -> CallbackArgs<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_arguments_are_bounded_to_u16() {
+        let parsed =
+            CallbackData::parse("c|unsubpg|-1001|7|70000|18446744073709551615").expect("parses");
+        assert_eq!(parsed.args.page, 7);
+        assert_eq!(parsed.args.ch_page, 0);
+        assert_eq!(parsed.args.chlist_page, 0);
+        let parsed = CallbackData::parse("c|unsubpg|-1001|65535|65535|65535").expect("parses");
+        assert_eq!(parsed.args.page, 65535);
+        assert_eq!(parsed.args.ch_page, 65535);
+        assert_eq!(parsed.args.chlist_page, 65535);
+    }
 
     #[test]
     fn every_op_parses_and_keeps_its_guard_tier() {

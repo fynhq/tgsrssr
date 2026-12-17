@@ -167,7 +167,7 @@ pub(super) async fn render_unsub_all_confirm(
     let subs = match db::get_subscriptions(&state.db, chat_id).await {
         Ok(s) => s,
         Err(e) => {
-            deliver_error_page(bot, &target, lang, &format!("{}", e)).await?;
+            deliver_error_page(bot, &target, lang, &format!("{:#}", e)).await?;
             return Ok(());
         }
     };

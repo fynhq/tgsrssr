@@ -57,6 +57,7 @@ pub async fn retire_prompt(bot: &Client, chat: i64, prompt_msg_id: i32, status: 
 #[derive(Debug, Clone, Default)]
 pub struct SendOutcome {
     pub media_failed: bool,
+    pub poll_failed: bool,
     pub entry_link: Option<String>,
     pub delivered_tg_link: Option<String>,
     pub delivered_message_id: Option<i64>,
@@ -213,16 +214,17 @@ pub async fn send_text_only(
                 rich_msg = Some(m);
             }
             Err(e) => {
-                crate::richmsg::note_send_error(&e);
-                let err_str = format!("{:#}", e);
+                crate::richmsg::note_send_error(e.source());
+                let err_str = format!("{:#}", e.source());
                 tracing::warn!(
                     chat_id = chat_id,
                     entry_id = %fetcher::entry_id(entry),
                     text_len = text_len,
+                    stage = ?e.stage(),
                     error = %err_str,
                     "rich text send failed"
                 );
-                if crate::sendpolicy::is_ambiguous_send_error(&e) {
+                if e.is_ambiguous_failure() {
                     tracing::warn!(
                         chat_id = chat_id,
                         entry_id = %fetcher::entry_id(entry),
@@ -253,6 +255,7 @@ pub async fn send_text_only(
     let poll_failed = try_send_poll(bot, chat_id, Some(m.id), meta).await;
     Ok(SendOutcome {
         media_failed: poll_failed,
+        poll_failed,
         entry_link: fetcher::entry_link(entry),
         delivered_tg_link: tg_message_link(&m),
         delivered_message_id: Some(i64::from(m.id)),
@@ -388,7 +391,7 @@ async fn send_rich_once(
     chat_id: i64,
     html: String,
     media: Vec<RichMedia>,
-) -> anyhow::Result<Message> {
+) -> Result<Message, richmsg::RichSendError> {
     pace(chat_id).await;
     richmsg::send_rich_message(bot, chat_id, html, media).await
 }
@@ -398,7 +401,7 @@ async fn try_send_rich_text(
     chat_id: i64,
     body: &str,
     footer: &str,
-) -> anyhow::Result<Message> {
+) -> Result<Message, richmsg::RichSendError> {
     let html = rich_html(body, footer, "", true);
     send_rich_once(bot, chat_id, html, Vec::new()).await
 }
@@ -411,30 +414,39 @@ async fn try_send_rich_media(
     caption_above_media: bool,
     album_media: &[&MediaItem],
     docs: &[&MediaItem],
-) -> anyhow::Result<Message> {
+) -> Result<Message, richmsg::RichSendError> {
     let media_count = album_media.len() + docs.len();
     if media_count == 0 {
-        anyhow::bail!("rich media enhancement called without media");
+        return Err(richmsg::RichSendError::prepare(anyhow::anyhow!(
+            "rich media enhancement called without media"
+        )));
     }
     if media_count > RICH_MEDIA_MAX {
-        anyhow::bail!("too many rich media attachments: {media_count}");
+        return Err(richmsg::RichSendError::prepare(anyhow::anyhow!(
+            "too many rich media attachments: {media_count}"
+        )));
     }
     if visible_len(text) > RICH_TEXT_MAX {
-        anyhow::bail!("rich message text too long: {}", visible_len(text));
+        return Err(richmsg::RichSendError::prepare(anyhow::anyhow!(
+            "rich message text too long: {}",
+            visible_len(text)
+        )));
     }
     let upload_bytes: u64 =
         album_media.iter().map(|m| m.size).sum::<u64>() + docs.iter().map(|m| m.size).sum::<u64>();
     if upload_bytes > RICH_MULTIPART_MEDIA_MAX {
-        anyhow::bail!(
+        return Err(richmsg::RichSendError::prepare(anyhow::anyhow!(
             "rich media upload payload too large: {} bytes (cap {})",
             upload_bytes,
             RICH_MULTIPART_MEDIA_MAX
-        );
+        )));
     }
 
     let media_html = rich_media_html(album_media, docs);
     let html = rich_html(text, "", &media_html, caption_above_media);
-    let media = build_rich_media_specs(album_media, docs).await?;
+    let media = build_rich_media_specs(album_media, docs)
+        .await
+        .map_err(richmsg::RichSendError::prepare)?;
     send_rich_once(bot, chat_id, html, media).await
 }
 
@@ -488,12 +500,9 @@ impl InputMediaFile {
     }
 }
 
-async fn thumb_upload(path: &std::path::Path) -> Option<Upload<'_>> {
-    if tokio::fs::File::open(path).await.is_ok() {
-        Some(Upload::from(path))
-    } else {
-        None
-    }
+async fn thumb_bytes(path: &std::path::Path) -> Option<(String, Vec<u8>)> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    Some((crate::media::logical_file_name(path), bytes))
 }
 
 async fn cached_input(
@@ -699,6 +708,7 @@ struct TailDelivery {
     first_doc: Option<Message>,
     caption_delivered: bool,
     media_failed: bool,
+    poll_failed: bool,
     // A caption carrier failed ambiguously before anything was delivered; never replay the entry.
     carrier_uncertain: bool,
 }
@@ -734,6 +744,7 @@ impl TailDelivery {
             first_doc: None,
             caption_delivered,
             media_failed,
+            poll_failed: false,
             carrier_uncertain: false,
         }
     }
@@ -955,6 +966,7 @@ impl TailDelivery {
     ) {
         if try_send_poll(bot, chat_id, self.reply_to(), meta).await {
             self.media_failed = true;
+            self.poll_failed = true;
         }
     }
 
@@ -977,6 +989,7 @@ impl TailDelivery {
             .map(|m| i64::from(m.id));
         SendOutcome {
             media_failed: self.media_failed,
+            poll_failed: self.poll_failed,
             entry_link: fetcher::entry_link(entry),
             delivered_tg_link,
             delivered_message_id,
@@ -1154,8 +1167,8 @@ pub async fn send_entry_with_media(
                 );
             }
             Err(e) => {
-                crate::richmsg::note_send_error(&e);
-                let err_str = format!("{:#}", e);
+                crate::richmsg::note_send_error(e.source());
+                let err_str = format!("{:#}", e.source());
                 tracing::warn!(
                     chat_id = chat_id,
                     entry_id = %fetcher::entry_id(entry),
@@ -1163,10 +1176,11 @@ pub async fn send_entry_with_media(
                     media_count = rich_media_count,
                     document_count = rich_docs.len(),
                     follow_up_documents = follow_docs.len(),
+                    stage = ?e.stage(),
                     error = %err_str,
                     "rich media send failed"
                 );
-                if crate::sendpolicy::is_ambiguous_send_error(&e) {
+                if e.is_ambiguous_failure() {
                     tracing::warn!(
                         chat_id = chat_id,
                         entry_id = %fetcher::entry_id(entry),
@@ -1390,6 +1404,14 @@ async fn send_doc_group(
                 for d in chunk.iter() {
                     inputs.push(resolve_input(db, d, "doc", use_cache).await?);
                 }
+                let mut thumb_data: Vec<Option<(String, Vec<u8>)>> =
+                    Vec::with_capacity(chunk.len());
+                for d in chunk.iter() {
+                    thumb_data.push(match (&d.thumb_path, use_thumbs) {
+                        (Some(tp), true) => thumb_bytes(tp).await,
+                        _ => None,
+                    });
+                }
                 let mut group: Vec<VtInputMedia> = Vec::with_capacity(chunk.len());
                 for (j, (d, inp)) in chunk.iter().zip(inputs.iter()).enumerate() {
                     let mut media = VtInputMedia::document(inp.source()?);
@@ -1402,12 +1424,8 @@ async fn send_doc_group(
                     if j == 0 && !group_caption.is_empty() {
                         media = media.caption(group_caption).parse_mode(ParseMode::Html);
                     }
-                    if use_thumbs {
-                        if let Some(tp) = &d.thumb_path {
-                            if let Some(up) = thumb_upload(tp).await {
-                                media = media.thumb(up);
-                            }
-                        }
+                    if let Some(Some((name, bytes))) = thumb_data.get(j) {
+                        media = media.thumb(Upload::bytes(name, bytes));
                     }
                     group.push(media);
                 }
@@ -1494,6 +1512,10 @@ async fn send_doc_msg(
         d.thumb_path.is_some(),
         |use_cache, attach_thumb| async move {
             let inp = resolve_input(db, d, "doc", use_cache).await?;
+            let thumb_data = match (&d.thumb_path, attach_thumb) {
+                (Some(tp), true) => thumb_bytes(tp).await,
+                _ => None,
+            };
             let mut req = bot.send_document(chat_id, inp.source()?);
             if let Some(name) = inp.file_name() {
                 req = req.file_name(name.to_string());
@@ -1502,12 +1524,8 @@ async fn send_doc_msg(
             if d.kind == MediaKind::Image {
                 req = req.disable_content_type_detection();
             }
-            if attach_thumb {
-                if let Some(tp) = &d.thumb_path {
-                    if let Some(up) = thumb_upload(tp).await {
-                        req = req.thumb(up);
-                    }
-                }
+            if let Some((name, bytes)) = &thumb_data {
+                req = req.thumb(Upload::bytes(name, bytes));
             }
             if !caption.is_empty() {
                 req = req.caption(caption).parse_mode(ParseMode::Html);
@@ -1705,6 +1723,10 @@ async fn send_op(
                 v.thumb_path.is_some(),
                 |cache_enabled, attach_thumb| async move {
                     let inp = resolve_input(db, v, "video", cache_enabled).await?;
+                    let thumb_data = match (&v.thumb_path, attach_thumb) {
+                        (Some(tp), true) => thumb_bytes(tp).await,
+                        _ => None,
+                    };
                     let mut req = bot.send_video(chat_id, inp.source()?);
                     if let Some(name) = inp.file_name() {
                         req = req.file_name(name.to_string());
@@ -1713,12 +1735,8 @@ async fn send_op(
                     if let Some(d) = v.duration_secs {
                         req = req.duration(crate::media::clamp_duration(d));
                     }
-                    if attach_thumb {
-                        if let Some(tp) = &v.thumb_path {
-                            if let Some(up) = thumb_upload(tp).await {
-                                req = req.thumb(up);
-                            }
-                        }
+                    if let Some((name, bytes)) = &thumb_data {
+                        req = req.thumb(Upload::bytes(name, bytes));
                     }
                     if !caption.is_empty() {
                         req = req.caption(caption).parse_mode(ParseMode::Html);
@@ -1754,6 +1772,14 @@ async fn send_op(
                         };
                         inputs.push(inp);
                     }
+                    let mut thumb_data: Vec<Option<(String, Vec<u8>)>> =
+                        Vec::with_capacity(items.len());
+                    for m in items.iter() {
+                        thumb_data.push(match (&m.thumb_path, attach_thumb) {
+                            (Some(tp), true) => thumb_bytes(tp).await,
+                            _ => None,
+                        });
+                    }
                     let mut group: Vec<VtInputMedia> = Vec::with_capacity(items.len());
                     for (j, (m, inp)) in items.iter().zip(inputs.iter()).enumerate() {
                         let source = inp.source()?;
@@ -1769,12 +1795,8 @@ async fn send_op(
                             if let Some(d) = m.duration_secs {
                                 media = media.duration(crate::media::clamp_duration(d));
                             }
-                            if attach_thumb {
-                                if let Some(tp) = &m.thumb_path {
-                                    if let Some(up) = thumb_upload(tp).await {
-                                        media = media.thumb(up);
-                                    }
-                                }
+                            if let Some(Some((name, bytes))) = thumb_data.get(j) {
+                                media = media.thumb(Upload::bytes(name, bytes));
                             }
                         }
                         if j == 0 && !caption.is_empty() {

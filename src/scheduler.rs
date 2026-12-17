@@ -478,6 +478,14 @@ async fn handle_send_failure(ctx: &SendFailureCtx<'_>) -> anyhow::Result<policy:
         }
     }
     let err_str = format!("{:#}", e);
+    if sendpolicy::is_auth_error(e) {
+        error!(
+            chat_id = %cfg.chat_id,
+            feed = %cfg.feed_url,
+            error = %err_str,
+            "telegram rejected the bot session; check BOT_TOKEN and TG_SESSION_PATH (not counted toward send_fail)"
+        );
+    }
     let failures = if sendpolicy::counts_toward_send_disable(e) {
         bump_send_failure(state, cfg).await
     } else {

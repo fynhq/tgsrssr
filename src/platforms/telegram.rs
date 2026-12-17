@@ -205,7 +205,21 @@ pub async fn fetch_telegram_channel(
             break;
         }
         let ctx = format!("Telegram channel @{} page {}", channel, page + 1);
-        let body_buf = crate::fetcher::read_body_capped(resp, &ctx).await?;
+        let body_buf = match crate::fetcher::read_body_capped(resp, &ctx).await {
+            Ok(buf) => buf,
+            Err(e) if page > 0 => {
+                tracing::warn!(
+                    channel = %channel,
+                    error = %e,
+                    "telegram page body read failed; stopping pagination"
+                );
+                break;
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Telegram channel body read failed: {}", ctx))
+            }
+        };
         let html = String::from_utf8_lossy(&body_buf).into_owned();
 
         if feed_title.is_none() {

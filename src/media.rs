@@ -32,6 +32,9 @@ static RE_URL_ICON_SPAN: LazyLock<regex::Regex> = LazyLock::new(|| {
 static RE_IMG_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"<img\b[^>]*?(?:src|data-src)\s*=\s*["']([^"']+)["']"#).unwrap()
 });
+static RE_IMG_DATA_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"<img\b[^>]*?\bdata-src\s*=\s*["']([^"']+)["']"#).unwrap()
+});
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MediaItem {
@@ -616,6 +619,12 @@ fn absolutize_media_url(entry: &Entry, raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
+fn is_http_scheme(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+}
+
 pub fn extract_media_urls(
     entry: &Entry,
     meta: Option<&crate::entrymeta::EntryMeta>,
@@ -624,6 +633,7 @@ pub fn extract_media_urls(
     let mut push = |url: String, mime: String, is_rt: bool, owner_mid: Option<String>| {
         let url = absolutize_media_url(entry, &url);
         if url.is_empty()
+            || !is_http_scheme(&url)
             || out.iter().any(|(u, _, _, _, _)| *u == url)
             || out.len() >= MAX_MEDIA_PER_ENTRY
         {
@@ -679,7 +689,10 @@ pub fn extract_media_urls(
 
         for caps in RE_IMG_TAG.captures_iter(&remaining) {
             let tag = caps.get(0).unwrap().as_str();
-            let Some(src_caps) = RE_IMG_SRC.captures(tag) else {
+            let Some(src_caps) = RE_IMG_DATA_SRC
+                .captures(tag)
+                .or_else(|| RE_IMG_SRC.captures(tag))
+            else {
                 continue;
             };
             let url = crate::htmltext::unescape_html(&src_caps[1]);
@@ -1571,6 +1584,18 @@ mod tests {
         let entry = entry_with_body(body);
         let urls = extract_media_urls(&entry, None);
         assert_eq!(urls.len(), 2);
+    }
+
+    #[test]
+    fn data_uri_placeholder_does_not_become_media_candidate() {
+        let body = r#"<img src="data:image/svg+xml,%3Csvg%3E" data-src="https://tvax1.sinaimg.cn/large/real.jpg">"#;
+        let entry = entry_with_body(body);
+        let urls = extract_media_urls(&entry, None);
+        assert_eq!(urls.len(), 1);
+        assert!(urls[0].0.contains("tvax1.sinaimg.cn/large/real.jpg"));
+
+        let only_data = entry_with_body(r#"<img src="data:image/png;base64,AAAA">"#);
+        assert!(extract_media_urls(&only_data, None).is_empty());
     }
 
     #[test]

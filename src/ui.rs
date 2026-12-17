@@ -162,6 +162,9 @@ pub(crate) async fn edit_or_send(
             if e.is_message_not_modified() {
                 return Ok(());
             }
+            if !edit_error_falls_back_to_send(&e) {
+                return Err(e);
+            }
             let mut s = bot
                 .send_message(chat, text)
                 .parse_mode(ParseMode::Html)
@@ -173,6 +176,11 @@ pub(crate) async fn edit_or_send(
         }
     }
     Ok(())
+}
+
+// Only deterministic edit rejections fall back to a new message; transient failures must not duplicate panels.
+fn edit_error_falls_back_to_send(e: &vaegram::Error) -> bool {
+    crate::sendpolicy::classify_vaegram_error(e) == crate::sendpolicy::SendFailureClass::Fatal
 }
 
 pub(crate) async fn render_cookies_panel(
@@ -451,7 +459,7 @@ pub(crate) async fn load_sub_or_deliver(
             Ok(None)
         }
         Err(e) => {
-            deliver_error_page(bot, target, lang, &format!("{}", e)).await?;
+            deliver_error_page(bot, target, lang, &format!("{:#}", e)).await?;
             Ok(None)
         }
     }
@@ -775,4 +783,26 @@ pub(crate) async fn render_feed_filter(
     let kb = InlineKeyboardMarkup::new(buttons);
     deliver(bot, &target, &text, Some(kb)).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_fallback_only_for_deterministic_rejections() {
+        assert!(!edit_error_falls_back_to_send(&vaegram::Error::Timeout));
+        let refused = vaegram::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        assert!(!edit_error_falls_back_to_send(&refused));
+        let flood = vaegram::Error::Rpc(vaegram::RpcError::new(420, "FLOOD_WAIT", Some(3)));
+        assert!(!edit_error_falls_back_to_send(&flood));
+        let entity =
+            vaegram::Error::Rpc(vaegram::RpcError::new(400, "ENTITY_BOUNDS_INVALID", None));
+        assert!(!edit_error_falls_back_to_send(&entity));
+        let missing = vaegram::Error::Rpc(vaegram::RpcError::new(400, "MESSAGE_ID_INVALID", None));
+        assert!(edit_error_falls_back_to_send(&missing));
+    }
 }

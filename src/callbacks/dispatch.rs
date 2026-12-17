@@ -474,6 +474,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                                 panel_msg_id,
                                 ch_page,
                                 chlist_page,
+                                lang,
                                 created_at: std::time::Instant::now(),
                             },
                         )
@@ -700,6 +701,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                                 panel_msg_id,
                                 ch_page,
                                 chlist_page,
+                                lang,
                                 created_at: std::time::Instant::now(),
                             },
                         )

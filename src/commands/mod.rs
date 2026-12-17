@@ -1060,17 +1060,18 @@ async fn handle_test(
     let author = fetcher::entry_author(entry);
     if prepared.items.is_empty() {
         tracing::info!("/test: text-only path (no media items)");
-        if let Some((question, options, is_multi)) = push::extract_poll(meta) {
-            tracing::info!(
-                question = %question, options = options.len(),
-                is_multi = is_multi,
-                "/test: poll extracted, sending"
-            );
-        } else {
-            tracing::info!("/test: no poll in entry");
-        }
     } else {
         tracing::info!(media_count = prepared.items.len(), "/test: rich media path");
+    }
+    let poll_present = push::extract_poll(meta).is_some();
+    if let Some((question, options, is_multi)) = push::extract_poll(meta) {
+        tracing::info!(
+            question = %question, options = options.len(),
+            is_multi = is_multi,
+            "/test: poll extracted, sending"
+        );
+    } else {
+        tracing::info!("/test: no poll in entry");
     }
     let send_started = std::time::Instant::now();
     tracing::info!(
@@ -1107,7 +1108,9 @@ async fn handle_test(
                 delivered_message_id = ?outcome.delivered_message_id,
                 entry_link = ?outcome.entry_link,
                 media_failed = outcome.media_failed,
+                poll_failed = outcome.poll_failed,
                 text_only = outcome.text_only,
+                text_partial = outcome.text_partial,
                 "/test: send outcome"
             );
             if prepared.items.is_empty() {
@@ -1117,16 +1120,18 @@ async fn handle_test(
                         tracing::info!("/test: nothing to send (format_entry_parts returned None)")
                     }
                 }
-                if push::extract_poll(meta).is_some() {
-                    if outcome.media_failed {
-                        tracing::warn!(chat_id = target_chat, "/test: poll send FAILED");
-                    } else {
-                        tracing::info!("/test: poll sent ok");
-                    }
+            }
+            if poll_present {
+                if outcome.poll_failed {
+                    tracing::warn!(chat_id = target_chat, "/test: poll send FAILED");
+                } else {
+                    tracing::info!("/test: poll sent ok");
                 }
             }
             tracing::info!(
-                delivered = ?outcome.delivered_tg_link, media_failed = outcome.media_failed,
+                delivered = ?outcome.delivered_tg_link,
+                media_failed = outcome.media_failed,
+                text_partial = outcome.text_partial,
                 "/test: done ok"
             );
             let mut text = if outcome.uncertain {
