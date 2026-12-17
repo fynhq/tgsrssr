@@ -1514,8 +1514,9 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0.chat_id, "allowed");
 
-        let active = active_subscription_urls(&pool, &[7]).await.unwrap();
-        assert_eq!(active, vec!["https://example.com/allowed"]);
+        let active = active_subscription_refs(&pool, &[7]).await.unwrap();
+        let urls: Vec<&str> = active.iter().map(|(_, url)| url.as_str()).collect();
+        assert_eq!(urls, vec!["https://example.com/allowed"]);
     }
 
     async fn test_pool_file(path: &Path) -> Db {

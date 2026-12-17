@@ -36,14 +36,17 @@ pub async fn register_fetch_job(
 ) -> anyhow::Result<()> {
     let interval = SCHEDULER_INTERVAL_MINUTES;
     let expr = format!("0 */{} * * * *", interval);
+    let platform_health =
+        std::sync::Arc::new(std::sync::Mutex::new(policy::PlatformHealth::default()));
 
     sched
         .add(Job::new_async(expr.as_str(), move |_uuid, _l| {
             let state = state.clone();
             let bot = bot.clone();
             let probe_bot = probe_bot.clone();
+            let platform_health = platform_health.clone();
             Box::pin(async move {
-                if let Err(e) = run_fetch_cycle(&state, &bot, &probe_bot).await {
+                if let Err(e) = run_fetch_cycle(&state, &bot, &probe_bot, &platform_health).await {
                     error!(error = %e, "fetch cycle failed");
                 }
             })
@@ -165,15 +168,15 @@ async fn note_zero_entry_round(state: &AppState, sub: &db::SubRow, round_zero: b
 
 #[derive(Default)]
 struct PlatRoundStats {
-    seen: tokio::sync::Mutex<std::collections::HashMap<&'static str, usize>>,
-    failed: tokio::sync::Mutex<std::collections::HashSet<&'static str>>,
-    ok: tokio::sync::Mutex<std::collections::HashSet<&'static str>>,
     last_err: tokio::sync::Mutex<std::collections::HashMap<&'static str, String>>,
-    active_counts: std::collections::HashMap<&'static str, usize>,
-    active_counts_valid: bool,
 }
 
-async fn run_fetch_cycle(state: &AppState, bot: &Client, probe_bot: &Client) -> anyhow::Result<()> {
+async fn run_fetch_cycle(
+    state: &AppState,
+    bot: &Client,
+    probe_bot: &Client,
+    platform_health: &std::sync::Mutex<policy::PlatformHealth>,
+) -> anyhow::Result<()> {
     if state
         .fetch_cycle_active
         .compare_exchange(
@@ -207,32 +210,25 @@ async fn run_fetch_cycle(state: &AppState, bot: &Client, probe_bot: &Client) -> 
         "fetch cycle: due subscriptions selected"
     );
 
-    let (active_counts, active_counts_valid) = match db::active_subscription_urls(
-        &state.db,
-        &allowed_owner_ids,
-    )
-    .await
-    {
-        Ok(urls) => {
-            let mut counts: std::collections::HashMap<&'static str, usize> =
+    let active_platform_ids: Option<
+        std::collections::HashMap<&'static str, std::collections::HashSet<i64>>,
+    > = match db::active_subscription_refs(&state.db, &allowed_owner_ids).await {
+        Ok(rows) => {
+            let mut map: std::collections::HashMap<&'static str, std::collections::HashSet<i64>> =
                 std::collections::HashMap::new();
-            for url in urls {
+            for (id, url) in rows {
                 if let Some(p) = platform_of_url(&url) {
-                    *counts.entry(p).or_insert(0) += 1;
+                    map.entry(p).or_default().insert(id);
                 }
             }
-            (counts, true)
+            Some(map)
         }
         Err(e) => {
-            warn!(error = %e, "active subscription count failed; skipping platform health this round");
-            (std::collections::HashMap::new(), false)
+            warn!(error = %e, "active subscription lookup failed; skipping platform health this round");
+            None
         }
     };
-    let stats = std::sync::Arc::new(PlatRoundStats {
-        active_counts,
-        active_counts_valid,
-        ..PlatRoundStats::default()
-    });
+    let stats = std::sync::Arc::new(PlatRoundStats::default());
 
     let (platform_subs, rss_subs): (Vec<_>, Vec<_>) = due
         .into_iter()
@@ -263,15 +259,16 @@ async fn run_fetch_cycle(state: &AppState, bot: &Client, probe_bot: &Client) -> 
     let mut plat_ok = 0usize;
     let mut plat_fail = 0usize;
     for (sub, cfg) in platform_subs {
-        if let Some(p) = platform_of_url(&sub.feed_url) {
-            if platform_cooldown_active(state, p).await {
-                info!(
-                    feed = %sub.feed_url,
-                    platform = p,
-                    "platform rate-limit cooldown active, skipping source"
-                );
-                continue;
-            }
+        let Some(p) = platform_of_url(&sub.feed_url) else {
+            continue;
+        };
+        if platform_cooldown_active(state, p).await {
+            info!(
+                feed = %sub.feed_url,
+                platform = p,
+                "platform rate-limit cooldown active, skipping source"
+            );
+            continue;
         }
         if !first_platform {
             let nanos = std::time::SystemTime::now()
@@ -282,22 +279,29 @@ async fn run_fetch_cycle(state: &AppState, bot: &Client, probe_bot: &Client) -> 
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
         first_platform = false;
+        let sub_id = sub.id;
         let feed_url = sub.feed_url.clone();
         let chat_id = sub.chat_id.clone();
-        match process_feed(state, bot, sub, cfg, &stats).await {
+        let ok = match process_feed(state, bot, sub, cfg, &stats).await {
             Ok(FeedStatus::Ok) => {
                 plat_ok += 1;
-                record_platform_outcome(&stats, &feed_url, true).await;
+                true
             }
             Ok(FeedStatus::Failed) => {
                 plat_fail += 1;
-                record_platform_outcome(&stats, &feed_url, false).await;
+                false
             }
             Err(e) => {
                 plat_fail += 1;
-                record_platform_outcome(&stats, &feed_url, false).await;
                 error!(feed = %feed_url, chat_id = %chat_id, error = %e, "platform feed processing failed");
+                false
             }
+        };
+        if let Some(active_ids) = active_platform_ids.as_ref().and_then(|map| map.get(p)) {
+            let mut health = platform_health
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            health.record(p, active_ids, sub_id, ok);
         }
     }
 
@@ -330,30 +334,20 @@ async fn run_fetch_cycle(state: &AppState, bot: &Client, probe_bot: &Client) -> 
     );
 
     const HYSTERESIS_ROUNDS: i64 = 2;
-    if !stats.active_counts_valid {
+    let Some(active_platform_ids) = &active_platform_ids else {
         return Ok(());
-    }
-    let seen = stats.seen.lock().await.clone();
-    let failed = stats.failed.lock().await.clone();
-    let ok_set = stats.ok.lock().await.clone();
+    };
     let last_err = stats.last_err.lock().await.clone();
-    for (&p, &seen_count) in &seen {
-        let active_count = stats.active_counts.get(p).copied().unwrap_or(seen_count);
-        let verdict = policy::platform_round_verdict(
-            seen_count,
-            active_count,
-            ok_set.contains(&p),
-            failed.contains(&p),
-        );
-        if verdict == policy::PlatformRound::Skip {
-            tracing::debug!(
-                platform = p,
-                seen = seen_count,
-                active = active_count,
-                "platform health deferred: not all active sources ran this round"
-            );
+    for (&p, active_ids) in active_platform_ids {
+        let verdict = {
+            let mut health = platform_health
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            health.take_verdict(p, active_ids)
+        };
+        let Some(verdict) = verdict else {
             continue;
-        }
+        };
         let streak_key = db::setting_key::platform_streak(p);
         let health_key = db::setting_key::platform_health(p);
         let is_down = matches!(
@@ -1110,7 +1104,6 @@ struct FeedOwnerCtx {
 async fn resolve_feed_owner(
     state: &AppState,
     sub: &db::SubRow,
-    stats: &PlatRoundStats,
 ) -> anyhow::Result<Option<FeedOwnerCtx>> {
     let owner_id = db::get_chat_owner(&state.db, &sub.chat_id).await?;
     if let Some(owner) = owner_id {
@@ -1132,9 +1125,6 @@ async fn resolve_feed_owner(
         Some(o) => state.config.trusted_private_allowed(o),
         None => false,
     };
-    if let Some(p) = platform_of_url(&sub.feed_url) {
-        *stats.seen.lock().await.entry(p).or_insert(0) += 1;
-    }
     Ok(Some(FeedOwnerCtx {
         owner_id,
         lang,
@@ -1236,7 +1226,7 @@ async fn process_feed(
     stats: &PlatRoundStats,
 ) -> anyhow::Result<FeedStatus> {
     let transport = crate::media::MediaTransport::new(&state.config);
-    let Some(owner) = resolve_feed_owner(state, &sub, stats).await? else {
+    let Some(owner) = resolve_feed_owner(state, &sub).await? else {
         return Ok(FeedStatus::Ok);
     };
     let FeedOwnerCtx {
@@ -1508,18 +1498,6 @@ async fn platform_cooldown_active(state: &AppState, platform: &'static str) -> b
             warn!(platform = platform, error = %e, "platform cooldown read failed, proceeding");
             false
         }
-    }
-}
-
-// One owner for the platform health sample: ok/failed both derive from the feed status.
-async fn record_platform_outcome(stats: &PlatRoundStats, feed_url: &str, ok: bool) {
-    let Some(p) = platform_of_url(feed_url) else {
-        return;
-    };
-    if ok {
-        stats.ok.lock().await.insert(p);
-    } else {
-        stats.failed.lock().await.insert(p);
     }
 }
 

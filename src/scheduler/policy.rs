@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 pub(super) const MEDIA_DL_MAX_RETRIES: i64 = 10;
 pub(super) const MEDIA_DL_MAX_DEFER_ROUNDS: i64 = 3;
 
@@ -49,27 +51,62 @@ pub(super) fn media_retry_step(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlatformRound {
-    Skip,
     AllFailed,
     AllOk,
     Mixed,
 }
 
-pub(super) fn platform_round_verdict(
-    seen: usize,
-    active: usize,
-    has_ok: bool,
-    has_failed: bool,
-) -> PlatformRound {
-    if seen < active {
-        return PlatformRound::Skip;
+#[derive(Debug, Default)]
+struct PlatformAccum {
+    samples: HashMap<i64, bool>,
+}
+
+// Per-source samples accumulated across fetch cycles until every active source contributed once.
+#[derive(Debug, Default)]
+pub(super) struct PlatformHealth {
+    accums: HashMap<&'static str, PlatformAccum>,
+}
+
+impl PlatformHealth {
+    pub(super) fn record(
+        &mut self,
+        platform: &'static str,
+        active_ids: &HashSet<i64>,
+        sub_id: i64,
+        ok: bool,
+    ) {
+        if active_ids.is_empty() || !active_ids.contains(&sub_id) {
+            return;
+        }
+        let accum = self.accums.entry(platform).or_default();
+        accum.samples.retain(|id, _| active_ids.contains(id));
+        accum.samples.insert(sub_id, ok);
     }
-    if has_failed && !has_ok {
-        PlatformRound::AllFailed
-    } else if has_ok && !has_failed {
-        PlatformRound::AllOk
-    } else {
-        PlatformRound::Mixed
+
+    pub(super) fn take_verdict(
+        &mut self,
+        platform: &'static str,
+        active_ids: &HashSet<i64>,
+    ) -> Option<PlatformRound> {
+        if active_ids.is_empty() {
+            self.accums.remove(platform);
+            return None;
+        }
+        let accum = self.accums.get_mut(platform)?;
+        accum.samples.retain(|id, _| active_ids.contains(id));
+        if !active_ids.iter().all(|id| accum.samples.contains_key(id)) {
+            return None;
+        }
+        let ok_count = accum.samples.values().filter(|ok| **ok).count();
+        let verdict = if ok_count == active_ids.len() {
+            PlatformRound::AllOk
+        } else if ok_count == 0 {
+            PlatformRound::AllFailed
+        } else {
+            PlatformRound::Mixed
+        };
+        accum.samples.clear();
+        Some(verdict)
     }
 }
 
@@ -154,32 +191,70 @@ mod tests {
         );
     }
 
+    fn ids(list: &[i64]) -> HashSet<i64> {
+        list.iter().copied().collect()
+    }
+
     #[test]
-    fn platform_round_requires_every_active_source() {
+    fn platform_health_waits_for_every_active_source() {
+        let mut health = PlatformHealth::default();
+        let active = ids(&[1, 2]);
+        health.record("x", &active, 1, true);
+        assert_eq!(health.take_verdict("x", &active), None);
+        health.record("x", &active, 2, false);
         assert_eq!(
-            platform_round_verdict(1, 2, true, false),
-            PlatformRound::Skip
+            health.take_verdict("x", &active),
+            Some(PlatformRound::Mixed)
         );
+        assert_eq!(health.take_verdict("x", &active), None);
+    }
+
+    #[test]
+    fn platform_health_accumulates_staggered_rounds() {
+        let mut health = PlatformHealth::default();
+        let active = ids(&[1, 2]);
+        health.record("weibo", &active, 1, false);
+        assert_eq!(health.take_verdict("weibo", &active), None);
+        health.record("weibo", &active, 2, false);
         assert_eq!(
-            platform_round_verdict(2, 2, true, true),
-            PlatformRound::Mixed
+            health.take_verdict("weibo", &active),
+            Some(PlatformRound::AllFailed)
+        );
+
+        health.record("weibo", &active, 1, true);
+        health.record("weibo", &active, 2, true);
+        assert_eq!(
+            health.take_verdict("weibo", &active),
+            Some(PlatformRound::AllOk)
         );
     }
 
     #[test]
-    fn platform_round_classifies_all_ok_and_all_failed() {
+    fn platform_health_handles_active_set_changes() {
+        let mut health = PlatformHealth::default();
+        health.record("t", &ids(&[1]), 1, true);
+        let grown = ids(&[1, 2]);
+        assert_eq!(health.take_verdict("t", &grown), None);
+        health.record("t", &grown, 2, true);
+        assert_eq!(health.take_verdict("t", &grown), Some(PlatformRound::AllOk));
+
+        health.record("t", &grown, 1, false);
+        let shrunk = ids(&[1]);
         assert_eq!(
-            platform_round_verdict(2, 2, true, false),
-            PlatformRound::AllOk
+            health.take_verdict("t", &shrunk),
+            Some(PlatformRound::AllFailed)
         );
-        assert_eq!(
-            platform_round_verdict(2, 2, false, true),
-            PlatformRound::AllFailed
-        );
-        assert_eq!(
-            platform_round_verdict(2, 2, false, false),
-            PlatformRound::Mixed
-        );
+    }
+
+    #[test]
+    fn platform_health_ignores_unknown_sources_and_empty_sets() {
+        let mut health = PlatformHealth::default();
+        let active = ids(&[1]);
+        health.record("t", &active, 99, true);
+        assert_eq!(health.take_verdict("t", &active), None);
+        assert_eq!(health.take_verdict("t", &ids(&[])), None);
+        health.record("t", &ids(&[]), 1, true);
+        assert_eq!(health.take_verdict("t", &ids(&[])), None);
     }
 
     #[test]

@@ -4,18 +4,18 @@ use super::chats::{
 use super::*;
 use sqlx::Row;
 
-pub async fn active_subscription_urls(
+pub async fn active_subscription_refs(
     db: &Db,
     allowed_owner_ids: &[i64],
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Vec<(i64, String)>> {
     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-        "SELECT s.feed_url
+        "SELECT s.id, s.feed_url
            FROM subscriptions s
            JOIN chats ch ON ch.chat_id = s.chat_id AND ch.enabled = 1
           WHERE s.active = 1 AND ",
     );
     super::push_delivery_owner_filter(&mut qb, "ch", allowed_owner_ids);
-    qb.build_query_scalar::<String>()
+    qb.build_query_as::<(i64, String)>()
         .fetch_all(db)
         .await
         .map_err(Into::into)
