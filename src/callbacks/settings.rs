@@ -263,10 +263,7 @@ pub(super) async fn load_chat_config_checked(
 ) -> anyhow::Result<db::ChatConfigRow> {
     match db::get_chat_config(db, chat_id).await? {
         Some(c) => Ok(c),
-        None => {
-            db::ensure_chat_config(db, chat_id).await.ok();
-            Ok(default_chat_config())
-        }
+        None => Ok(default_chat_config()),
     }
 }
 
@@ -280,7 +277,7 @@ fn default_chat_config() -> db::ChatConfigRow {
     }
 }
 
-fn content_mode_value(m: &str) -> &'static str {
+pub(super) fn content_mode_value(m: &str) -> &'static str {
     match ContentMode::from_str(m) {
         ContentMode::TitleSummary => "title_summary",
         ContentMode::TitleContent => "title_content",
@@ -291,7 +288,7 @@ fn content_mode_value(m: &str) -> &'static str {
     }
 }
 
-fn source_display_value(s: &str) -> &'static str {
+pub(super) fn source_display_value(s: &str) -> &'static str {
     match SourceDisplay::from_str(s) {
         SourceDisplay::Author => "author",
         SourceDisplay::None => "none",

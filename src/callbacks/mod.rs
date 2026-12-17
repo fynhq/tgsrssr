@@ -50,10 +50,30 @@ pub(super) struct CallbackCtx<'a> {
     pub op: data::CallbackOp,
     pub guard_chat_id: Option<&'a str>,
 }
+
+tokio::task_local! {
+    static CALLBACK_ANSWERED: std::cell::Cell<bool>;
+}
+
+// Telegram accepts only the first answer per callback; late ones are wasted RPCs.
+pub(crate) fn answer_cb<'a>(
+    bot: &'a Client,
+    qid: i64,
+) -> vaegram::methods::AnswerCallbackQuery<'a> {
+    let _ = CALLBACK_ANSWERED.try_with(|flag| flag.set(true));
+    bot.answer_callback_query(qid)
+}
+
+fn callback_already_answered() -> bool {
+    CALLBACK_ANSWERED
+        .try_with(|flag| flag.get())
+        .unwrap_or(false)
+}
+
 pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> ResponseResult<()> {
     let qid = q.id;
     let data = if q.data.is_empty() {
-        bot.answer_callback_query(qid).await.ok();
+        answer_cb(&bot, qid).await.ok();
         return Ok(());
     } else {
         q.data.clone()
@@ -61,14 +81,14 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
 
     let user_id = q.from_user.id;
     if !state.config.is_allowed(user_id) {
-        bot.answer_callback_query(qid).await.ok();
+        answer_cb(&bot, qid).await.ok();
         return Ok(());
     }
     if !callback_message_location(&q)
         .map(|(chat, _)| is_private_chat(chat))
         .unwrap_or(false)
     {
-        bot.answer_callback_query(qid).await.ok();
+        answer_cb(&bot, qid).await.ok();
         return Ok(());
     }
 
@@ -79,7 +99,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
         Some(cb) => cb,
         None => {
             tracing::warn!("malformed or unknown callback data rejected (fail-closed)");
-            bot.answer_callback_query(qid).await.ok();
+            answer_cb(&bot, qid).await.ok();
             return Ok(());
         }
     };
@@ -88,7 +108,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
             Some(id) => Some(id.to_string()),
             None => {
                 tracing::warn!(op = %cb.op.as_str(), "callback missing its chat id (fail-closed)");
-                bot.answer_callback_query(qid).await.ok();
+                answer_cb(&bot, qid).await.ok();
                 return Ok(());
             }
         },
@@ -103,7 +123,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
                         error = %e,
                         "ownership guard: subscription lookup failed, rejecting (fail-closed)"
                     );
-                    bot.answer_callback_query(qid)
+                    answer_cb(&bot, qid)
                         .text(i18n::t(lang, "op_failed_retry"))
                         .await
                         .ok();
@@ -112,7 +132,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
             },
             None => {
                 tracing::warn!(op = %cb.op.as_str(), "callback missing its subscription id (fail-closed)");
-                bot.answer_callback_query(qid).await.ok();
+                answer_cb(&bot, qid).await.ok();
                 return Ok(());
             }
         },
@@ -129,7 +149,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
                     error = %e,
                     "ownership guard: permission lookup failed, rejecting (fail-closed)"
                 );
-                bot.answer_callback_query(qid)
+                answer_cb(&bot, qid)
                     .text(i18n::t(lang, "op_failed_retry"))
                     .await
                     .ok();
@@ -143,7 +163,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
                 target_chat = %gcid,
                 "ownership guard rejected callback"
             );
-            bot.answer_callback_query(qid)
+            answer_cb(&bot, qid)
                 .text(i18n::t(lang, "no_permission"))
                 .await
                 .ok();
@@ -161,7 +181,8 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
         op: cb.op,
         guard_chat_id: guard_chat_id.as_deref(),
     };
-    let res: ResponseResult<()> = async {
+    let res: ResponseResult<()> = CALLBACK_ANSWERED
+        .scope(std::cell::Cell::new(false), async {
         match cb.op {
         op if dispatch::is_config_op(op) => dispatch::config(&ctx).await?,
         op if dispatch::is_source_op(op) => dispatch::source(&ctx).await?,
@@ -179,7 +200,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
                 return Ok(());
             };
             let Some(next) = Lang::from_code(code) else {
-                bot.answer_callback_query(qid)
+                answer_cb(&bot, qid)
                     .text(i18n::t(lang, "op_failed_retry"))
                     .await
                     .ok();
@@ -188,11 +209,11 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
             let key = Lang::setting_key(user_id);
             if let Err(e) = db::set_setting(&state.db, &key, next.db_value()).await {
                 tracing::warn!(user_id = user_id, error = %e, "language picker: preference write failed");
-                bot.answer_callback_query(qid).text(i18n::t(lang, "op_failed_retry")).await.ok();
+                answer_cb(&bot, qid).text(i18n::t(lang, "op_failed_retry")).await.ok();
                 return Ok(());
             }
             let toast = i18n::t(next, "lang_switched");
-            bot.answer_callback_query(q.id).text(toast).await.ok();
+            answer_cb(&bot, q.id).text(toast).await.ok();
             render_channel_list(&bot, PageTarget::Edit(&q), &state, user_id, 0, next).await?;
         }
         data::CallbackOp::Unsub => {
@@ -230,7 +251,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
                         None
                     }
                 };
-                bot.answer_callback_query(qid).await.ok();
+                answer_cb(&bot, qid).await.ok();
                 if let Some(op) = removed_op {
                     crate::push::retire_prompt(
                         &bot,
@@ -254,20 +275,20 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
         }
         data::CallbackOp::Cookies => {
             if !state.config.is_admin(user_id) {
-                bot.answer_callback_query(qid).await.ok();
+                answer_cb(&bot, qid).await.ok();
             } else if let Some(pid) = cb.args.value {
                 if let Some(p) = crate::platforms::find_platform(pid) {
                     if !p.needs_cookie {
-                        bot.answer_callback_query(qid)
+                        answer_cb(&bot, qid)
                             .text(i18n::fill(i18n::t(lang, "ck_no_need"), &[p.label]))
                             .await.ok();
                     } else {
                     let Some((chat, panel_msg_id)) = callback_message_location(&q) else {
-                        bot.answer_callback_query(qid).await.ok();
+                        answer_cb(&bot, qid).await.ok();
                         return Ok(());
                     };
                     let chat = chat.id;
-                    bot.answer_callback_query(qid).await.ok();
+                    answer_cb(&bot, qid).await.ok();
                     let prompt_text = i18n::fill(i18n::t(lang, "ck_prompt"), &[p.label]);
                     let platform_id = p.id.to_string();
                     start_pending_op(&bot, &state, chat, user_id, prompt_text, false, lang, |prompt_msg_id| {
@@ -282,19 +303,21 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
                     }
                 } else {
                     tracing::warn!(platform = %pid, "ck: unknown platform id in callback");
-                    bot.answer_callback_query(qid).text(i18n::t(lang, "ck_unknown")).await.ok();
+                    answer_cb(&bot, qid).text(i18n::t(lang, "ck_unknown")).await.ok();
                 }
             }
         }
         _ => {
-            bot.answer_callback_query(qid).await.ok();
+            answer_cb(&bot, qid).await.ok();
         }
         }
         Ok(())
-    }
-    .await;
+        })
+        .await;
 
-    bot.answer_callback_query(qid).await.ok();
+    if !callback_already_answered() {
+        bot.answer_callback_query(qid).await.ok();
+    }
 
     if let Err(e) = &res {
         tracing::warn!(user_id = user_id, op = %cb.op.as_str(), error = %e, "callback dispatch failed (spinner cleared)");
@@ -312,14 +335,14 @@ pub(super) async fn fetch_sub_or_toast(
     match db::get_subscription_by_id(&state.db, id).await {
         Ok(Some(sub)) => Some(sub),
         Ok(None) => {
-            bot.answer_callback_query(qid)
+            answer_cb(bot, qid)
                 .text(i18n::t(lang, "sub_not_found"))
                 .await
                 .ok();
             None
         }
         Err(e) => {
-            bot.answer_callback_query(qid)
+            answer_cb(bot, qid)
                 .text(toast_text(
                     i18n::t(lang, "op_failed").replace("{:#}", &format!("{:#}", e)),
                 ))

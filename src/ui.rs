@@ -114,7 +114,7 @@ pub(crate) async fn deliver(
         }
         PageTarget::Edit(q) => {
             if let Some((chat, mid)) = callback_message_location(q) {
-                bot.answer_callback_query(q.id).await.ok();
+                crate::callbacks::answer_cb(bot, q.id).await.ok();
                 edit_or_send(bot, chat.id, mid, text, kb).await?;
             } else {
                 tracing::warn!(callback_id = %q.id, "deliver: callback has no chat message, cannot render page");

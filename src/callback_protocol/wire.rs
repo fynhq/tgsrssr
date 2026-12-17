@@ -76,7 +76,7 @@ pub(crate) fn config_page(
             | CallbackOp::ConfigLinkPreview
             | CallbackOp::ConfigCaption
     ));
-    format!("c|{}|{chat_id}|{ch_page}|{chlist_page}", op.as_str())
+    format!("{}|{chat_id}|{ch_page}|{chlist_page}", op_prefix(op))
 }
 
 pub(crate) fn config_value(
@@ -93,8 +93,8 @@ pub(crate) fn config_value(
             | CallbackOp::ConfigSourceValue
     ));
     format!(
-        "c|{}|{chat_id}|{value}|{ch_page}|{chlist_page}",
-        op.as_str()
+        "{}|{chat_id}|{value}|{ch_page}|{chlist_page}",
+        op_prefix(op)
     )
 }
 
@@ -126,7 +126,7 @@ pub(crate) fn source_action(
             | CallbackOp::SourceFilterMode
             | CallbackOp::SourceFilterKeywords
     ));
-    format!("c|{}|{sub_id}|{ch_page}|{chlist_page}", op.as_str())
+    format!("{}|{sub_id}|{ch_page}|{chlist_page}", op_prefix(op))
 }
 
 pub(crate) fn source_value(
@@ -142,7 +142,7 @@ pub(crate) fn source_value(
             | CallbackOp::SourceModeValue
             | CallbackOp::SourceSourceValue
     ));
-    format!("c|{}|{sub_id}|{value}|{ch_page}|{chlist_page}", op.as_str())
+    format!("{}|{sub_id}|{value}|{ch_page}|{chlist_page}", op_prefix(op))
 }
 
 pub(crate) fn cookies(platform: &str) -> String {
@@ -226,6 +226,48 @@ mod tests {
         for (op, raw) in cases {
             let parsed = CallbackData::parse(&raw).expect(&raw);
             assert_eq!(parsed.op, op, "{raw}");
+            let a = parsed.args;
+            match op {
+                CallbackOp::Channel => {
+                    assert_eq!(a.id, Some("-1001"), "{raw}");
+                    assert_eq!((a.ch_page, a.chlist_page), (2, 3), "{raw}");
+                }
+                CallbackOp::ChannelList => assert_eq!(a.page, 4, "{raw}"),
+                CallbackOp::Language => assert_eq!(a.value, Some("zh"), "{raw}"),
+                CallbackOp::Unsub => {
+                    assert_eq!(a.id, Some("7"), "{raw}");
+                    assert_eq!((a.page, a.ch_page, a.chlist_page), (1, 2, 3), "{raw}");
+                }
+                CallbackOp::UnsubPage | CallbackOp::UnsubAllAsk | CallbackOp::UnsubAll => {
+                    assert_eq!(a.id, Some("-1001"), "{raw}");
+                    assert_eq!((a.page, a.ch_page, a.chlist_page), (1, 2, 3), "{raw}");
+                }
+                CallbackOp::ResumeAll => {
+                    assert_eq!(a.id, Some("-1001"), "{raw}");
+                    assert_eq!((a.chlist_page, a.ch_page), (3, 2), "{raw}");
+                }
+                CallbackOp::Config | CallbackOp::ConfigInterval => {
+                    assert_eq!(a.id, Some("-1001"), "{raw}");
+                    assert_eq!((a.ch_page, a.chlist_page), (2, 3), "{raw}");
+                }
+                CallbackOp::ConfigModeValue => {
+                    assert_eq!(a.id, Some("-1001"), "{raw}");
+                    assert_eq!(a.value, Some("title_summary"), "{raw}");
+                    assert_eq!((a.ch_page, a.chlist_page), (2, 3), "{raw}");
+                }
+                CallbackOp::Source | CallbackOp::SourcePause => {
+                    assert_eq!(a.id, Some("7"), "{raw}");
+                    assert_eq!((a.ch_page, a.chlist_page), (2, 3), "{raw}");
+                }
+                CallbackOp::SourceIntervalValue => {
+                    assert_eq!(a.id, Some("7"), "{raw}");
+                    assert_eq!(a.value, Some("inherit"), "{raw}");
+                    assert_eq!((a.ch_page, a.chlist_page), (2, 3), "{raw}");
+                }
+                CallbackOp::Cookies => assert_eq!(a.value, Some("weibo"), "{raw}"),
+                CallbackOp::CancelOp | CallbackOp::Page => {}
+                _ => panic!("unexpected round-trip op {op:?}"),
+            }
         }
     }
 

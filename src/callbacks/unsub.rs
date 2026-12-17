@@ -37,7 +37,7 @@ pub(super) async fn handle_unsub_callback(
     let chat_id = sub.chat_id.clone();
 
     if let Err(e) = db::delete_subscription(&state.db, sub_id).await {
-        bot.answer_callback_query(qid)
+        answer_cb(bot, qid)
             .text(toast_text(i18n::t(lang, "op_failed").replacen(
                 "{:#}",
                 &format!("{:#}", e),
@@ -51,7 +51,7 @@ pub(super) async fn handle_unsub_callback(
     info!(sub_id = sub_id, feed = %feed_url, "subscription removed");
 
     let chat = callback_message_location(q).map(|(chat, _)| chat.id);
-    bot.answer_callback_query(qid).await.ok();
+    answer_cb(bot, qid).await.ok();
     if let Some(chat) = chat {
         let href = crate::push::escape_attr(&feed_url);
         let name_html = crate::push::escape_html(&name);
@@ -237,14 +237,14 @@ pub(super) async fn handle_unsub_all_callback(
 ) -> ResponseResult<()> {
     let qid = q.id;
     let Some((panel_chat, panel_mid)) = callback_message_location(q) else {
-        bot.answer_callback_query(qid).await.ok();
+        answer_cb(bot, qid).await.ok();
         return Ok(());
     };
 
     let subs = match db::get_subscriptions(&state.db, chat_id).await {
         Ok(s) => s,
         Err(e) => {
-            bot.answer_callback_query(qid)
+            answer_cb(bot, qid)
                 .text(toast_text(i18n::t(lang, "op_failed").replacen(
                     "{:#}",
                     &format!("{:#}", e),
@@ -257,7 +257,7 @@ pub(super) async fn handle_unsub_all_callback(
     };
 
     if subs.is_empty() {
-        bot.answer_callback_query(qid)
+        answer_cb(bot, qid)
             .text(i18n::t(lang, "unsub_no_subs"))
             .await
             .ok();
@@ -273,7 +273,7 @@ pub(super) async fn handle_unsub_all_callback(
         !inflight.insert(key)
     };
     if duplicate {
-        bot.answer_callback_query(qid)
+        answer_cb(bot, qid)
             .text(i18n::t(lang, "unsuball_dup"))
             .await
             .ok();
@@ -304,7 +304,7 @@ pub(super) async fn handle_unsub_all_callback(
                 error = format!("{:#}", e),
                 "failed to delete all subscriptions (transaction rolled back)"
             );
-            bot.answer_callback_query(qid)
+            answer_cb(bot, qid)
                 .text(toast_text(i18n::t(lang, "op_failed").replacen(
                     "{:#}",
                     &format!("{:#}", e),
@@ -339,7 +339,7 @@ pub(super) async fn handle_unsub_all_callback(
         "all subscriptions removed"
     );
 
-    bot.answer_callback_query(qid).await.ok();
+    answer_cb(bot, qid).await.ok();
     let title_html = crate::push::format_chat_title_html(&title, chat_id);
     let chat_html = crate::push::format_chat_id_html(chat_id);
     let count_s = count.to_string();
