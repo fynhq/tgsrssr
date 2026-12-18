@@ -301,7 +301,7 @@ fn is_placeholder_image(url: &str) -> bool {
     let file = path_part.rsplit('/').next().unwrap_or(path_part);
     ["placeholder", "default_pic", "default_cover"]
         .iter()
-        .any(|prefix| file.starts_with(prefix))
+        .any(|token| file.contains(token))
 }
 
 fn media_enrich_for(url: &str) -> Option<&'static crate::platforms::MediaEnrich> {
@@ -701,11 +701,7 @@ pub fn extract_media_urls(
         {
             return;
         }
-        if is_placeholder_image(&url)
-            || media_enrich_for(&url)
-                .and_then(|e| e.is_placeholder_image)
-                .is_some_and(|f| f(&url))
-        {
+        if is_placeholder_image(&url) {
             return;
         }
         let kind = MediaKind::from_mime_or_ext(&mime, &url);
@@ -1859,6 +1855,39 @@ mod tests {
 
         let only_data = entry_with_body(r#"<img src="data:image/png;base64,AAAA">"#);
         assert!(extract_media_urls(&only_data, None).is_empty());
+    }
+
+    #[test]
+    fn placeholder_default_pic_in_file_name_skipped() {
+        let body = r#"<figure><img src="https://img.huxiucdn.com/article/article_default_picpath_v1.png?imageView2/1/w/1440/h/810/|imageMogr2/strip/interlace/1/quality/85/format/png"></figure><img src="https://img.huxiucdn.com/article/content/26-12-18/be0d2d53.png"><img src="https://cdn.example.com/placeholder.png"><img src="https://cdn.example.com/default_cover.jpg">"#;
+        let entry = entry_with_body(body);
+        let urls = extract_media_urls(&entry, None);
+        assert_eq!(
+            urls.len(),
+            1,
+            "expected only the real photo, got: {:?}",
+            urls
+        );
+        assert!(urls[0].0.contains("be0d2d53.png"), "got: {:?}", urls);
+    }
+
+    #[test]
+    fn placeholder_matching_uses_file_name_only() {
+        assert!(is_placeholder_image(
+            "https://img.huxiucdn.com/article/article_default_picpath_v1.png?imageView2/1/w/1440/h/810/"
+        ));
+        assert!(is_placeholder_image(
+            "https://cdn.example.com/a/placeholder.png"
+        ));
+        assert!(is_placeholder_image(
+            "https://cdn.example.com/a/default_cover.jpg"
+        ));
+        assert!(!is_placeholder_image(
+            "https://cdn.example.com/placeholder/real.png"
+        ));
+        assert!(!is_placeholder_image(
+            "https://cdn.example.com/real.png?label=placeholder"
+        ));
     }
 
     #[test]

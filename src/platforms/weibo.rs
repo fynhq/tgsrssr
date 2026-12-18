@@ -1449,7 +1449,6 @@ pub(crate) static MEDIA_ENRICH: super::MediaEnrich = super::MediaEnrich {
     upgrade_image_url,
     enrich_video_url: |state, owner_mid, url| Box::pin(enrich_video_url(state, owner_mid, url)),
     video_owner_mid: Some(video_owner_mid),
-    is_placeholder_image: Some(is_placeholder_image),
     is_video_link: Some(is_video_link),
 };
 
@@ -1463,10 +1462,6 @@ fn video_owner_mid(video_block: &str) -> Option<String> {
     RE_VIDEO_OWNER_MID
         .captures(video_block)
         .map(|c| c[1].to_string())
-}
-
-fn is_placeholder_image(url: &str) -> bool {
-    url.to_lowercase().contains("article_default_picpath")
 }
 
 fn is_video_link(href: &str) -> bool {

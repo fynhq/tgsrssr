@@ -165,7 +165,6 @@ pub struct MediaEnrich {
     pub upgrade_image_url: fn(&str) -> String,
     pub enrich_video_url: PlatformMediaEnrichFn,
     pub video_owner_mid: Option<fn(&str) -> Option<String>>,
-    pub is_placeholder_image: Option<fn(&str) -> bool>,
     pub is_video_link: Option<fn(&str) -> bool>,
 }
 
