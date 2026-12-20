@@ -113,6 +113,7 @@ const DELIVERED_UNMARKED_MAX: usize = 4096;
 #[derive(Default)]
 pub struct DeliveredUnmarked {
     keys: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
 }
 
 impl DeliveredUnmarked {
@@ -122,16 +123,20 @@ impl DeliveredUnmarked {
 
     pub fn insert(&mut self, chat_id: &str, feed_url: &str, entry_id: &str) {
         let key = Self::entry_key(chat_id, feed_url, entry_id);
-        if self.keys.len() >= DELIVERED_UNMARKED_MAX && !self.keys.contains(&key) {
-            if let Some(evicted) = self.keys.iter().next().cloned() {
+        if self.keys.contains(&key) {
+            return;
+        }
+        if self.keys.len() >= DELIVERED_UNMARKED_MAX {
+            if let Some(evicted) = self.order.pop_front() {
                 self.keys.remove(&evicted);
                 tracing::warn!(
                     cap = DELIVERED_UNMARKED_MAX,
-                    "delivered-unmarked set is full; evicted an entry"
+                    "delivered-unmarked set is full; evicted the oldest entry"
                 );
             }
         }
-        self.keys.insert(key);
+        self.keys.insert(key.clone());
+        self.order.push_back(key);
     }
 
     pub fn contains(&self, chat_id: &str, feed_url: &str, entry_id: &str) -> bool {
@@ -140,8 +145,12 @@ impl DeliveredUnmarked {
     }
 
     pub fn remove(&mut self, chat_id: &str, feed_url: &str, entry_id: &str) {
-        self.keys
-            .remove(&Self::entry_key(chat_id, feed_url, entry_id));
+        let key = Self::entry_key(chat_id, feed_url, entry_id);
+        if self.keys.remove(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
     }
 }
 
@@ -646,5 +655,14 @@ mod tests {
             "https://a/feed",
             &format!("e{}", DELIVERED_UNMARKED_MAX + 15)
         ));
+        assert!(
+            !set.contains("1", "https://a/feed", "e0"),
+            "oldest entry must be evicted first"
+        );
+        assert!(set.contains("1", "https://a/feed", "e16"));
+        assert_eq!(set.order.len(), DELIVERED_UNMARKED_MAX);
+        set.remove("1", "https://a/feed", "e16");
+        assert!(!set.contains("1", "https://a/feed", "e16"));
+        assert_eq!(set.order.len(), set.keys.len());
     }
 }

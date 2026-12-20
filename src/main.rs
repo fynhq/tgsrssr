@@ -571,29 +571,13 @@ async fn wait_for_bot_api(bot: &Client) -> anyhow::Result<String> {
 }
 
 const CLEANUP_INTERVAL_MINUTES: u64 = 60;
+const CLEANUP_CRON: &str = "0 0 * * * *";
 
 async fn register_cleanup_job(sched: &JobScheduler, state: AppState) -> anyhow::Result<()> {
-    let interval = CLEANUP_INTERVAL_MINUTES;
-    let (expr, gate_secs) = ("0 * * * * *".to_string(), Some(interval.saturating_mul(60)));
-    let last_run = std::sync::Arc::new(std::sync::Mutex::new(Some(std::time::Instant::now())));
-
     sched
-        .add(Job::new_async(expr.as_str(), move |_uuid, _l| {
+        .add(Job::new_async(CLEANUP_CRON, move |_uuid, _l| {
             let state = state.clone();
-            let last_run = last_run.clone();
             Box::pin(async move {
-                if let Some(gate_secs) = gate_secs {
-                    let now = std::time::Instant::now();
-                    let mut last = match last_run.lock() {
-                        Ok(guard) => guard,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    if last.is_some_and(|prev| now.duration_since(prev).as_secs() < gate_secs) {
-                        return;
-                    }
-                    *last = Some(now);
-                    drop(last);
-                }
                 if state
                     .cleanup_active
                     .compare_exchange(
@@ -614,7 +598,10 @@ async fn register_cleanup_job(sched: &JobScheduler, state: AppState) -> anyhow::
         })?)
         .await?;
 
-    info!(interval_min = interval, "cleanup job registered");
+    info!(
+        interval_min = CLEANUP_INTERVAL_MINUTES,
+        "cleanup job registered"
+    );
     Ok(())
 }
 

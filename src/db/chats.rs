@@ -18,6 +18,7 @@ pub async fn upsert_chat(
     username: Option<&str>,
     added_by: Option<&str>,
 ) -> anyhow::Result<()> {
+    let mut tx = super::begin_write(db).await?;
     sqlx::query(
         r#"INSERT INTO chats (chat_id, chat_type, title, username, added_by, enabled, last_seen_at)
            VALUES (?1, ?2, ?3, ?4, ?5, 1, datetime('now'))
@@ -35,15 +36,16 @@ pub async fn upsert_chat(
     .bind(title)
     .bind(username)
     .bind(added_by)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
         .bind(setting_key::chat_prefix(
             setting_key::SEND_FAIL_PREFIX,
             chat_id,
         ))
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -196,14 +198,22 @@ pub async fn get_chat(db: &Db, chat_id: &str) -> anyhow::Result<Option<ChatRow>>
     Ok(row)
 }
 
-pub async fn set_chat_enabled(db: &Db, chat_id: &str, enabled: bool) -> anyhow::Result<bool> {
+pub async fn disable_chat_and_clear_outbox(db: &Db, chat_id: &str) -> anyhow::Result<bool> {
+    let mut tx = super::begin_write(db).await?;
     let result =
-        sqlx::query("UPDATE chats SET enabled = ?, updated_at = datetime('now') WHERE chat_id = ?")
-            .bind(if enabled { 1 } else { 0 })
+        sqlx::query("UPDATE chats SET enabled = 0, updated_at = datetime('now') WHERE chat_id = ?")
             .bind(chat_id)
-            .execute(db)
+            .execute(&mut *tx)
             .await?;
-    Ok(result.rows_affected() > 0)
+    let changed = result.rows_affected() > 0;
+    if changed {
+        sqlx::query("DELETE FROM outbox WHERE chat_id = ?")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(changed)
 }
 
 pub async fn can_manage_chat(db: &Db, user_id: i64, chat_id: &str) -> anyhow::Result<bool> {

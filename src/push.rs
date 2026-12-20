@@ -170,6 +170,26 @@ pub async fn try_send_poll(
     false
 }
 
+fn uncertain_outcome(entry: &Entry) -> SendOutcome {
+    SendOutcome {
+        entry_link: fetcher::entry_link(entry),
+        uncertain: true,
+        ..SendOutcome::default()
+    }
+}
+
+fn text_failure_outcome(entry: &Entry, e: anyhow::Error) -> anyhow::Result<SendOutcome> {
+    if crate::sendpolicy::is_ambiguous_send_error(&e) {
+        tracing::warn!(
+            entry_id = %fetcher::entry_id(entry),
+            error = %format!("{:#}", e),
+            "text send outcome uncertain; not replaying through outbox"
+        );
+        return Ok(uncertain_outcome(entry));
+    }
+    Err(e)
+}
+
 pub async fn send_text_only(
     bot: &Client,
     chat_id: i64,
@@ -231,11 +251,7 @@ pub async fn send_text_only(
                         entry_id = %fetcher::entry_id(entry),
                         "rich text outcome uncertain; not falling back to standard path"
                     );
-                    return Ok(SendOutcome {
-                        entry_link: fetcher::entry_link(entry),
-                        uncertain: true,
-                        ..SendOutcome::default()
-                    });
+                    return Ok(uncertain_outcome(entry));
                 }
                 tracing::warn!(
                     chat_id = chat_id,
@@ -247,10 +263,10 @@ pub async fn send_text_only(
     }
     let (m, text_partial) = match rich_msg {
         Some(m) => (m, false),
-        None => {
-            let sent = send_entry_msg(bot, chat_id, &body, &footer, opts.link_preview).await?;
-            (sent.first, sent.partial)
-        }
+        None => match send_entry_msg(bot, chat_id, &body, &footer, opts.link_preview).await {
+            Ok(sent) => (sent.first, sent.partial),
+            Err(e) => return text_failure_outcome(entry, e),
+        },
     };
     let poll_failed = try_send_poll(bot, chat_id, Some(m.id), meta).await;
     Ok(SendOutcome {
@@ -718,6 +734,10 @@ fn media_fallback_allowed(sent: usize, err: &anyhow::Error) -> bool {
     sent > 0 || doc_fallback_allowed(err)
 }
 
+fn doc_fallback_carrier_uncertain(carried_caption: bool, err: &anyhow::Error) -> bool {
+    carried_caption && crate::sendpolicy::is_ambiguous_send_error(err)
+}
+
 struct TailDelivery {
     anchor: Option<Message>,
     first_doc: Option<Message>,
@@ -822,6 +842,12 @@ impl TailDelivery {
                         self.media_failed = true;
                         return;
                     }
+                    if docs.len() == 1 {
+                        tracing::warn!(chat_id = chat_id, error = %err_str, "document send failed");
+                        self.last_carrier_error = Some(e);
+                        self.media_failed = true;
+                        return;
+                    }
                     tracing::warn!(
                         chat_id = chat_id,
                         error = %err_str,
@@ -838,14 +864,14 @@ impl TailDelivery {
                         }
                     }
                     for (i, d) in docs.iter().enumerate().skip(delivered.len()) {
-                        let cap = if i == 0 && self.anchor.is_none() {
+                        let doc_cap = if i == 0 && self.anchor.is_none() {
                             cap
                         } else {
                             ""
                         };
-                        match send_doc_msg(bot, db, chat_id, d, cap, chain_id).await {
+                        match send_doc_msg(bot, db, chat_id, d, doc_cap, chain_id).await {
                             Ok(m) => {
-                                if !cap.is_empty() {
+                                if !doc_cap.is_empty() {
                                     self.caption_delivered = true;
                                 }
                                 if self.first_doc.is_none() {
@@ -858,6 +884,9 @@ impl TailDelivery {
                             Err(e) => {
                                 tracing::warn!(chat_id = chat_id, error = %e, "document send failed");
                                 self.media_failed = true;
+                                if doc_fallback_carrier_uncertain(!doc_cap.is_empty(), &e) {
+                                    self.carrier_uncertain = true;
+                                }
                                 self.last_carrier_error = Some(e);
                                 break;
                             }
@@ -970,7 +999,11 @@ impl TailDelivery {
                 self.media_failed = true;
                 return Ok(());
             }
-            anyhow::bail!("overflow text has no delivered caption carrier");
+            let context = "overflow text has no delivered caption carrier";
+            return Err(match self.last_carrier_error.take() {
+                Some(e) => e.context(context),
+                None => anyhow::anyhow!(context),
+            });
         }
         let reply_to = self.reply_to();
         for chunk in chunks {
@@ -1117,11 +1150,7 @@ async fn fallback_after_main_media_failure(
                             entry_id = %fetcher::entry_id(entry),
                             "text fallback outcome uncertain; not replaying through outbox"
                         );
-                        return Ok(SendOutcome {
-                            entry_link: fetcher::entry_link(entry),
-                            uncertain: true,
-                            ..SendOutcome::default()
-                        });
+                        return Ok(uncertain_outcome(entry));
                     }
                     return Err(te.context(format!(
                         "media send failed ({:#}) and text fallback also failed",
@@ -1278,11 +1307,7 @@ pub async fn send_entry_with_media(
                         entry_id = %fetcher::entry_id(entry),
                         "rich media outcome uncertain; not falling back to standard path"
                     );
-                    return Ok(SendOutcome {
-                        entry_link: fetcher::entry_link(entry),
-                        uncertain: true,
-                        ..SendOutcome::default()
-                    });
+                    return Ok(uncertain_outcome(entry));
                 }
                 tracing::warn!(
                     chat_id = chat_id,
@@ -1343,11 +1368,7 @@ pub async fn send_entry_with_media(
                         entry_id = %fetcher::entry_id(entry),
                         "media send outcome uncertain; not falling back to text"
                     );
-                    return Ok(SendOutcome {
-                        entry_link: fetcher::entry_link(entry),
-                        uncertain: true,
-                        ..SendOutcome::default()
-                    });
+                    return Ok(uncertain_outcome(entry));
                 }
                 return fallback_after_main_media_failure(
                     bot,
@@ -2821,5 +2842,58 @@ mod tests {
 
         let line = source_line(&entry, "t", Some(&long), SourceDisplay::Author);
         assert_eq!(visible_len(&line), 8 + SOURCE_DISPLAY_MAX);
+    }
+
+    #[test]
+    fn ambiguous_text_failure_becomes_uncertain_outcome() {
+        let entry = rss_entry_with_body("body");
+        let out =
+            text_failure_outcome(&entry, anyhow::Error::new(vaegram::Error::Timeout)).unwrap();
+        assert!(out.uncertain);
+        assert_eq!(out.entry_link.as_deref(), Some("https://example.com/post"));
+        let refused = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        let err = text_failure_outcome(&entry, refused).unwrap_err();
+        assert_eq!(
+            crate::sendpolicy::classify_send_error(&err),
+            crate::sendpolicy::SendFailureClass::Retryable
+        );
+    }
+
+    #[test]
+    fn doc_fallback_ambiguous_first_doc_marks_carrier_uncertain() {
+        let timeout = anyhow::Error::new(vaegram::Error::Timeout);
+        let refused = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        assert!(doc_fallback_carrier_uncertain(true, &timeout));
+        assert!(!doc_fallback_carrier_uncertain(false, &timeout));
+        assert!(!doc_fallback_carrier_uncertain(true, &refused));
+    }
+
+    #[tokio::test]
+    async fn overflow_without_carrier_keeps_carrier_error_class() {
+        let bot = vaegram::Client::offline();
+        let mut tail = TailDelivery::new(None, false, false);
+        let refused = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        tail.last_carrier_error = Some(refused);
+        let err = tail
+            .send_overflow(&bot, 1, &["overflow".to_string()])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::sendpolicy::classify_send_error(&err),
+            crate::sendpolicy::SendFailureClass::Retryable
+        );
+        assert!(!crate::sendpolicy::counts_toward_send_disable(&err));
+        assert!(err
+            .to_string()
+            .contains("overflow text has no delivered caption carrier"));
     }
 }

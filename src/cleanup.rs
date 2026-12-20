@@ -70,8 +70,7 @@ async fn outbox_protected_paths(
                 }
             }
             Err(e) => {
-                warn!(error = %e, "outbox media_json parse failed; skipping media cleanup to protect retry media");
-                anyhow::bail!("outbox media_json parse failed: {}", e);
+                warn!(error = %e, "outbox media_json parse failed; skipping that row for media protection");
             }
         }
     }
@@ -519,5 +518,42 @@ mod tests {
         assert_eq!(outbound_cutoff(today, 168), sub(8));
         assert_eq!(outbound_cutoff(today, 87_600), sub(3651));
         assert_eq!(outbound_cutoff(today, u64::MAX), today);
+    }
+
+    #[tokio::test]
+    async fn corrupt_media_json_row_is_skipped_without_disabling_protection() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let item = crate::media::MediaItem {
+            path: PathBuf::from("outbound/2026-01-01/a.jpg"),
+            kind: crate::media::MediaKind::Image,
+            width: 1,
+            height: 1,
+            size: 1,
+            is_gif: false,
+            thumb_path: Some(PathBuf::from("outbound/2026-01-01/a.thumb")),
+            duration_secs: None,
+            content_hash: "h".to_string(),
+            is_retweet: false,
+        };
+        let good = serde_json::to_string(&vec![item]).unwrap();
+        for (entry, media_json) in [("bad", "{not json"), ("good", good.as_str())] {
+            sqlx::query(
+                "INSERT INTO outbox (chat_id, feed_url, entry_id, entry_json, media_json, next_retry_at, created_at) VALUES ('1', 'https://e/f', ?, '{}', ?, 0, 0)",
+            )
+            .bind(entry)
+            .bind(media_json)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let protected = outbox_protected_paths(&pool).await.unwrap();
+        assert!(protected.contains(&PathBuf::from("outbound/2026-01-01/a.jpg")));
+        assert!(protected.contains(&PathBuf::from("outbound/2026-01-01/a.thumb")));
+        assert_eq!(protected.len(), 2);
     }
 }

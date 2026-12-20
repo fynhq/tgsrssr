@@ -52,7 +52,7 @@ pub(super) struct CallbackCtx<'a> {
 }
 
 tokio::task_local! {
-    static CALLBACK_ANSWERED: std::cell::Cell<bool>;
+    static CALLBACK_ANSWERED: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
 // Telegram accepts only the first answer per callback; late ones are wasted RPCs.
@@ -60,14 +60,9 @@ pub(crate) fn answer_cb<'a>(
     bot: &'a Client,
     qid: i64,
 ) -> vaegram::methods::AnswerCallbackQuery<'a> {
-    let _ = CALLBACK_ANSWERED.try_with(|flag| flag.set(true));
+    let _ =
+        CALLBACK_ANSWERED.try_with(|flag| flag.store(true, std::sync::atomic::Ordering::Relaxed));
     bot.answer_callback_query(qid)
-}
-
-fn callback_already_answered() -> bool {
-    CALLBACK_ANSWERED
-        .try_with(|flag| flag.get())
-        .unwrap_or(false)
 }
 
 pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> ResponseResult<()> {
@@ -181,8 +176,9 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
         op: cb.op,
         guard_chat_id: guard_chat_id.as_deref(),
     };
+    let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let res: ResponseResult<()> = CALLBACK_ANSWERED
-        .scope(std::cell::Cell::new(false), async {
+        .scope(answered.clone(), async {
         match cb.op {
         op if dispatch::is_config_op(op) => dispatch::config(&ctx).await?,
         op if dispatch::is_source_op(op) => dispatch::source(&ctx).await?,
@@ -315,7 +311,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
         })
         .await;
 
-    if !callback_already_answered() {
+    if !answered.load(std::sync::atomic::Ordering::Relaxed) {
         bot.answer_callback_query(qid).await.ok();
     }
 
@@ -440,11 +436,8 @@ pub async fn handle_my_chat_member(
         }
         Some(ChatMemberStatus::Left | ChatMemberStatus::Banned) | None => {
             // A bot-removal event must soft-disable, not purge; purge is an unauthenticated data-loss path.
-            match db::set_chat_enabled(&state.db, &chat_id, false).await {
+            match db::disable_chat_and_clear_outbox(&state.db, &chat_id).await {
                 Ok(true) => {
-                    if let Err(e) = db::delete_outbox_for_chat(&state.db, &chat_id).await {
-                        warn!(chat_id = %chat_id, error = %e, "bot removed: failed to clear outbox");
-                    }
                     info!(
                         chat_id = %chat_id,
                         actor = %inviter_id,
@@ -463,4 +456,25 @@ pub async fn handle_my_chat_member(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn callback_answer_flag_is_visible_after_scope() {
+        let bot = Client::offline();
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        CALLBACK_ANSWERED
+            .scope(answered.clone(), async {
+                let _ = answer_cb(&bot, 1).await;
+            })
+            .await;
+        assert!(answered.load(std::sync::atomic::Ordering::Relaxed));
+
+        let untouched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        CALLBACK_ANSWERED.scope(untouched.clone(), async {}).await;
+        assert!(!untouched.load(std::sync::atomic::Ordering::Relaxed));
+    }
 }

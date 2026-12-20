@@ -1907,13 +1907,18 @@ fn outbox_abandon_due(
     now - anchor >= OUTBOX_ABANDON_SECS
 }
 
-async fn abandon_outbox_row(bot: &Client, state: &AppState, row: &db::OutboxRow, reason_key: &str) {
+async fn abandon_outbox_row(
+    bot: &Client,
+    state: &AppState,
+    row: &db::OutboxRow,
+    reason_key: &str,
+) -> bool {
     // Mark first: if the write fails, the row stays queued and is retried next tick without
     // sending the same abandonment notice again.
     if let Err(e) = db::mark_entry_sent(&state.db, &row.chat_id, &row.feed_url, &row.entry_id).await
     {
         warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to mark abandoned entry as sent; keeping the row");
-        return;
+        return false;
     }
     let lang = match db::get_chat_owner(&state.db, &row.chat_id).await {
         Ok(Some(owner)) => owner_lang(state, owner).await,
@@ -1935,6 +1940,28 @@ async fn abandon_outbox_row(bot: &Client, state: &AppState, row: &db::OutboxRow,
     db::delete_setting(&state.db, &db::setting_key::outbox_media_lost(row.id))
         .await
         .ok();
+    true
+}
+
+async fn outbox_notice_context(
+    state: &AppState,
+    row: &db::OutboxRow,
+) -> (String, Lang, Option<i64>) {
+    let chat_title = db::get_chat(&state.db, &row.chat_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|c| c.title.or(c.username))
+        .unwrap_or_else(|| row.chat_id.clone());
+    let (lang, owner_id) = match db::get_chat_owner(&state.db, &row.chat_id).await {
+        Ok(Some(owner)) => (owner_lang(state, owner).await, Some(owner)),
+        _ => (Lang::En, None),
+    };
+    (chat_title, lang, owner_id)
+}
+
+fn outbox_recheck_deliverable(result: &anyhow::Result<Option<bool>>) -> bool {
+    matches!(result, Ok(Some(true)))
 }
 
 async fn maybe_notify_outbox_media_lost(
@@ -2026,7 +2053,22 @@ async fn run_outbox_retry(
     }
     let due_ids =
         db::outbox_due_ids(&state.db, now, OUTBOX_BATCH_LIMIT, &allowed_owner_ids).await?;
-    if due_ids.is_empty() {
+    let expired_ids = match db::outbox_expired_undeliverable_ids(
+        &state.db,
+        now.saturating_sub(OUTBOX_UNATTEMPTED_MAX_SECS),
+        now.saturating_sub(OUTBOX_ABANDON_SECS),
+        OUTBOX_BATCH_LIMIT,
+        &allowed_owner_ids,
+    )
+    .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            warn!(error = %e, "outbox: expired undeliverable query failed");
+            Vec::new()
+        }
+    };
+    if due_ids.is_empty() && expired_ids.is_empty() {
         return Ok(());
     }
     if due_ids.len() as i64 == OUTBOX_BATCH_LIMIT {
@@ -2082,8 +2124,11 @@ async fn run_outbox_retry(
                 attempts = row.attempts,
                 "outbox entry abandoned after 72h of retries"
             );
-            abandon_outbox_row(bot, state, &row, "notif_timeout_72h").await;
-            abandoned += 1;
+            if abandon_outbox_row(bot, state, &row, "notif_timeout_72h").await {
+                abandoned += 1;
+            } else {
+                skipped += 1;
+            }
             continue;
         }
 
@@ -2091,8 +2136,11 @@ async fn run_outbox_retry(
             Ok(e) => e,
             Err(e) => {
                 error!(entry_id = %row.entry_id, error = %e, "outbox: failed to deserialize entry");
-                abandon_outbox_row(bot, state, &row, "notif_entry_unreadable").await;
-                abandoned += 1;
+                if abandon_outbox_row(bot, state, &row, "notif_entry_unreadable").await {
+                    abandoned += 1;
+                } else {
+                    skipped += 1;
+                }
                 continue;
             }
         };
@@ -2135,8 +2183,11 @@ async fn run_outbox_retry(
                 feed = %row.feed_url,
                 "outbox entry abandoned: MediaOnly without sendable media"
             );
-            abandon_outbox_row(bot, state, &row, reason).await;
-            abandoned += 1;
+            if abandon_outbox_row(bot, state, &row, reason).await {
+                abandoned += 1;
+            } else {
+                skipped += 1;
+            }
             continue;
         }
 
@@ -2201,6 +2252,9 @@ async fn run_outbox_retry(
                     if let Err(e) = db::outbox_delete(&state.db, row.id).await {
                         warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to delete entry");
                     }
+                    db::delete_setting(&state.db, &db::setting_key::outbox_media_lost(row.id))
+                        .await
+                        .ok();
                     dropped += 1;
                 }
                 Err(e) => {
@@ -2222,6 +2276,27 @@ async fn run_outbox_retry(
             serde_json::from_str(&row.meta_json).ok()
         };
         let meta_ref = outbox_meta.as_ref();
+
+        let deliverable =
+            db::subscription_deliverable(&state.db, &row.chat_id, &row.feed_url).await;
+        if !outbox_recheck_deliverable(&deliverable) {
+            match deliverable {
+                Ok(state_now) => warn!(
+                    entry_id = %row.entry_id,
+                    feed = %row.feed_url,
+                    deliverable = ?state_now,
+                    "outbox: subscription no longer deliverable, skipping this round"
+                ),
+                Err(e) => warn!(
+                    entry_id = %row.entry_id,
+                    feed = %row.feed_url,
+                    error = %e,
+                    "outbox: deliverability recheck failed, skipping this round (fail-closed)"
+                ),
+            }
+            skipped += 1;
+            continue;
+        }
 
         let result = if media_items.is_empty() {
             push::send_text_only(
@@ -2260,17 +2335,7 @@ async fn run_outbox_retry(
                     || send_outcome.media_failed
                     || send_outcome.uncertain;
                 let (chat_title, lang, owner_id) = if needs_notice {
-                    let chat_title = db::get_chat(&state.db, &row.chat_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|c| c.title.or(c.username))
-                        .unwrap_or_else(|| row.chat_id.clone());
-                    let (lang, owner_id) = match db::get_chat_owner(&state.db, &row.chat_id).await {
-                        Ok(Some(owner)) => (owner_lang(state, owner).await, Some(owner)),
-                        _ => (Lang::En, None),
-                    };
-                    (chat_title, lang, owner_id)
+                    outbox_notice_context(state, &row).await
                 } else {
                     (String::new(), Lang::En, None)
                 };
@@ -2321,6 +2386,48 @@ async fn run_outbox_retry(
                         ),
                     }
                 }
+                if crate::sendpolicy::is_ambiguous_send_error(&e) {
+                    warn!(
+                        entry_id = %row.entry_id,
+                        feed = %row.feed_url,
+                        error = %e,
+                        "outbox retry outcome uncertain; not resending"
+                    );
+                    sent += 1;
+                    let (chat_title, lang, owner_id) = outbox_notice_context(state, &row).await;
+                    let entry_link = fetcher::entry_link(&entry).unwrap_or_default();
+                    let outcome = push::SendOutcome {
+                        entry_link: Some(entry_link.clone()),
+                        uncertain: true,
+                        ..push::SendOutcome::default()
+                    };
+                    let effects = SendSuccessCtx {
+                        bot,
+                        state,
+                        chat_id: &row.chat_id,
+                        feed_url: &row.feed_url,
+                        entry_id: &row.entry_id,
+                        chat_title: &chat_title,
+                        lang,
+                    };
+                    apply_send_success(
+                        &effects,
+                        &outcome,
+                        &SendSuccessExtras {
+                            owner_id,
+                            feed_title: &row.feed_title,
+                            entry_link: &entry_link,
+                            download_warnings: &[],
+                            oversized: &[],
+                            notify_oversized: false,
+                            dl_retry_note: "",
+                            outbox_row_id: Some(row.id),
+                        },
+                        "outbox: failed to mark entry sent (may re-push on re-subscribe)",
+                    )
+                    .await;
+                    continue;
+                }
                 let attempts = row.attempts.saturating_add(1);
                 retried += 1;
                 let backoff = outbox_backoff_secs(attempts);
@@ -2347,6 +2454,53 @@ async fn run_outbox_retry(
                     warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to update retry state");
                 }
             }
+        }
+    }
+    for id in expired_ids {
+        let row = match db::outbox_get(&state.db, id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                dropped += 1;
+                continue;
+            }
+            Err(e) => {
+                warn!(outbox_id = id, error = %e, "outbox: expired row fetch failed, skipping");
+                skipped += 1;
+                continue;
+            }
+        };
+        match db::is_entry_sent(&state.db, &row.chat_id, &row.feed_url, &row.entry_id).await {
+            Ok(true) => {
+                if let Err(e) = db::outbox_delete(&state.db, row.id).await {
+                    warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to delete entry");
+                }
+                db::delete_setting(&state.db, &db::setting_key::outbox_media_lost(row.id))
+                    .await
+                    .ok();
+                dropped += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                warn!(entry_id = %row.entry_id, error = %e, "outbox: expired is_entry_sent check failed, skipping (fail-closed)");
+                skipped += 1;
+                continue;
+            }
+        }
+        let row_now = Timestamp::now().as_second();
+        if !outbox_abandon_due(row.created_at, row.first_attempt_at, row.attempts, row_now) {
+            continue;
+        }
+        warn!(
+            entry_id = %row.entry_id,
+            feed = %row.feed_url,
+            attempts = row.attempts,
+            "outbox entry abandoned while undeliverable after retry window"
+        );
+        if abandon_outbox_row(bot, state, &row, "notif_timeout_72h").await {
+            abandoned += 1;
+        } else {
+            skipped += 1;
         }
     }
     info!(
@@ -2389,6 +2543,24 @@ mod tests {
             &anyhow::anyhow!("Weibo cookie invalid"),
             "Weibo cookie invalid"
         ));
+        let missing =
+            "X feeds require an admin-configured login credential (admin: configure it from the bot menu)";
+        assert!(!marks_cookie_expired(&anyhow::anyhow!(missing), missing));
+        let weibo_missing = "weibo feeds require an admin-configured login credential (admin: configure it from the bot menu)";
+        assert!(!marks_cookie_expired(
+            &anyhow::anyhow!(weibo_missing),
+            weibo_missing
+        ));
+    }
+
+    #[test]
+    fn outbox_deliverability_recheck_requires_explicit_true() {
+        assert!(outbox_recheck_deliverable(&Ok(Some(true))));
+        assert!(!outbox_recheck_deliverable(&Ok(Some(false))));
+        assert!(!outbox_recheck_deliverable(&Ok(None)));
+        assert!(!outbox_recheck_deliverable(&Err(anyhow::anyhow!(
+            "database is locked"
+        ))));
     }
 
     #[test]

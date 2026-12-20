@@ -725,15 +725,20 @@ mod tests {
             "outbox must not deliver after the owner loses whitelist access"
         );
 
-        assert!(set_chat_enabled(&pool, "1", false).await.unwrap());
+        assert!(disable_chat_and_clear_outbox(&pool, "1").await.unwrap());
         assert!(outbox_due_ids(&pool, 1, 10, &[42])
             .await
             .unwrap()
             .is_empty());
         assert!(!can_manage_chat(&pool, 42, "1").await.unwrap());
-        assert!(set_chat_enabled(&pool, "1", true).await.unwrap());
-        assert!(can_manage_chat(&pool, 42, "1").await.unwrap());
-        assert_eq!(outbox_due_ids(&pool, 1, 10, &[42]).await.unwrap().len(), 1);
+        let cleared: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE chat_id = '1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cleared, 0, "bot removal must clear queued outbox rows");
+        assert!(!disable_chat_and_clear_outbox(&pool, "missing")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
