@@ -145,8 +145,19 @@ pub fn truncate_text(s: &str, max_units: usize) -> String {
 
 // One owner for the trailing-punctuation rule when a bare URL is cut out of prose.
 pub fn trim_url_tail(raw: &str) -> &str {
-    fn count(s: &str, needle: char) -> usize {
-        s.chars().filter(|c| *c == needle).count()
+    let (mut paren_open, mut paren_close) = (0usize, 0usize);
+    let (mut bracket_open, mut bracket_close) = (0usize, 0usize);
+    let (mut brace_open, mut brace_close) = (0usize, 0usize);
+    for ch in raw.chars() {
+        match ch {
+            '(' => paren_open += 1,
+            ')' => paren_close += 1,
+            '[' => bracket_open += 1,
+            ']' => bracket_close += 1,
+            '{' => brace_open += 1,
+            '}' => brace_close += 1,
+            _ => {}
+        }
     }
     let mut end = raw.len();
     loop {
@@ -156,13 +167,19 @@ pub fn trim_url_tail(raw: &str) -> &str {
         };
         let trim = match last {
             '.' | ',' | ';' | ':' | '!' | '?' | '&' => true,
-            ')' => count(s, ')') > count(s, '('),
-            ']' => count(s, ']') > count(s, '['),
-            '}' => count(s, '}') > count(s, '{'),
+            ')' => paren_close > paren_open,
+            ']' => bracket_close > bracket_open,
+            '}' => brace_close > brace_open,
             _ => false,
         };
         if !trim {
             break;
+        }
+        match last {
+            ')' => paren_close -= 1,
+            ']' => bracket_close -= 1,
+            '}' => brace_close -= 1,
+            _ => {}
         }
         end -= last.len_utf8();
     }
@@ -1108,7 +1125,7 @@ pub fn split_html_safe(text: &str, limit: usize) -> Vec<String> {
                 "split_html_safe found no safe raw cut; falling back to plain text"
             );
             let plain = strip_html_tags(&remaining);
-            if visible_len(&plain) > limit {
+            if utf16_len(&plain) > limit {
                 chunks.extend(
                     split_plain_utf16(&plain, limit)
                         .into_iter()
@@ -1135,7 +1152,7 @@ pub fn split_html_safe(text: &str, limit: usize) -> Vec<String> {
                 "split_html_safe cannot make progress within the limit; falling back to plain text"
             );
             let plain = strip_html_tags(&remaining);
-            if visible_len(&plain) > limit {
+            if utf16_len(&plain) > limit {
                 chunks.extend(
                     split_plain_utf16(&plain, limit)
                         .into_iter()
@@ -1828,5 +1845,42 @@ second paragraph</a> tail"#;
         assert_eq!(decode_entities("&#+65;"), "&#+65;");
         assert_eq!(decode_entities("&#x+41;"), "&#x+41;");
         assert_eq!(decode_entities("&#9999999;"), "&#9999999;");
+    }
+
+    #[test]
+    fn trim_url_tail_keeps_balanced_and_trims_unbalanced_brackets() {
+        assert_eq!(trim_url_tail(""), "");
+        assert_eq!(trim_url_tail("https://e.com/a"), "https://e.com/a");
+        assert_eq!(trim_url_tail("https://e.com/a)"), "https://e.com/a");
+        assert_eq!(trim_url_tail("https://e.com/a_(b)"), "https://e.com/a_(b)");
+        assert_eq!(trim_url_tail("https://e.com/a_(b))"), "https://e.com/a_(b)");
+        assert_eq!(trim_url_tail("https://e.com/[a]"), "https://e.com/[a]");
+        assert_eq!(trim_url_tail("https://e.com/a]},;"), "https://e.com/a");
+        assert_eq!(trim_url_tail("https://e.com/a)]}"), "https://e.com/a");
+        assert_eq!(trim_url_tail("https://e.com/a}}"), "https://e.com/a");
+        assert_eq!(trim_url_tail("https://e.com/a..."), "https://e.com/a");
+    }
+
+    #[test]
+    fn trim_url_tail_handles_long_trailing_bracket_run_in_one_pass() {
+        let raw = format!("https://e.com/a{}", ")".repeat(200_000));
+        assert_eq!(trim_url_tail(&raw), "https://e.com/a");
+        let balanced = format!(
+            "{}https://e.com/a{}",
+            "(".repeat(200_000),
+            ")".repeat(200_000)
+        );
+        assert_eq!(trim_url_tail(&balanced), balanced);
+    }
+
+    #[test]
+    fn split_html_safe_fallback_counts_single_decoded_plain_length() {
+        let long_tag = format!("<a href=\"https://e.com/{}\">", "x".repeat(40));
+        let html = format!("{}{}", long_tag, "&amp;lt;".repeat(5));
+        let out = split_html_safe(&html, 10);
+        assert!(out.len() >= 2, "expected fallback split, got: {out:?}");
+        for c in &out {
+            assert!(visible_len(c) <= 10, "chunk exceeds limit: {c}");
+        }
     }
 }

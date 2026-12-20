@@ -106,12 +106,16 @@ fn normalize_bare_url(raw: &str) -> Option<(String, String)> {
 }
 
 const MAX_LINKS_PER_BODY: usize = 2000;
+const MAX_BARE_URL_CHARS: usize = 2048;
 
 fn linkify_bare_urls(text: &str, links: &mut Vec<(String, String)>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
     for m in RE_BARE_URL.find_iter(text) {
-        if !bare_url_can_start(text, m.start()) || links.len() >= MAX_LINKS_PER_BODY {
+        if !bare_url_can_start(text, m.start())
+            || links.len() >= MAX_LINKS_PER_BODY
+            || m.as_str().len() > MAX_BARE_URL_CHARS
+        {
             continue;
         }
         let raw = m.as_str();
@@ -570,7 +574,7 @@ pub fn html_to_plain(html: &str) -> String {
 
 pub fn is_media_href(href: &str) -> bool {
     let lower = href.to_lowercase();
-    let path = lower.split('?').next().unwrap_or(&lower);
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
     const MEDIA_EXT: [&str; 9] = [
         ".mp4", ".mov", ".webm", ".m4v", ".jpg", ".jpeg", ".png", ".gif", ".webp",
     ];
@@ -579,7 +583,7 @@ pub fn is_media_href(href: &str) -> bool {
 
 pub(crate) fn is_video_href(href: &str) -> bool {
     let lower = href.to_lowercase();
-    let path = lower.split('?').next().unwrap_or(&lower);
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
     const VIDEO_EXT: [&str; 4] = [".mp4", ".mov", ".webm", ".m4v"];
     VIDEO_EXT.iter().any(|e| path.ends_with(e)) || crate::platforms::is_platform_video_link(href)
 }
@@ -694,14 +698,39 @@ pub(crate) fn html_to_telegram_html_with(html: &str, table_mode: TableMode) -> S
     replace_cow!(out, RE_LINE_INDENT, "");
     replace_cow!(out, RE_MULTI_SPACE, " ");
 
-    let mut out = collapse_blank_lines(&out);
-    for (idx, table) in tables.iter().enumerate() {
-        let token = format!("\u{FFFE}TBL{}\u{FFFE}", idx);
-        if out.contains(&token) {
-            out = out.replace(&token, table);
-        }
-    }
+    let out = collapse_blank_lines(&out);
+    let out = substitute_table_tokens(&out, &tables);
     out.trim().to_string()
+}
+
+fn substitute_table_tokens(html: &str, tables: &[String]) -> String {
+    if tables.is_empty() || !html.contains('\u{FFFE}') {
+        return html.to_string();
+    }
+    const TOKEN: char = '\u{FFFE}';
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(pos) = rest.find(TOKEN) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + TOKEN.len_utf8()..];
+        if let Some(stripped) = after.strip_prefix("TBL") {
+            if let Some(end_rel) = stripped.find(TOKEN) {
+                let parsed = stripped[..end_rel]
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|idx| *idx < tables.len());
+                if let Some(idx) = parsed {
+                    out.push_str(&tables[idx]);
+                    rest = &stripped[end_rel + TOKEN.len_utf8()..];
+                    continue;
+                }
+            }
+        }
+        out.push(TOKEN);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn resolve_link_tokens(html: &str, links: &[(String, String)]) -> String {
@@ -1083,6 +1112,43 @@ mod tests {
         assert!(out.contains("foo.txt/bar"));
         assert!(out.contains("v1.2.3"));
         assert!(out.contains("user@example.com"));
+    }
+
+    #[test]
+    fn overlong_bare_url_stays_plain_text() {
+        let body = "a".repeat(2100);
+        let url = format!("https://example.com/{body}");
+        let out = html_to_telegram_html(&url);
+        assert!(
+            !out.contains("<a "),
+            "overlong URL must not be linkified: {out}"
+        );
+        assert!(out.contains(&body), "visible URL text must be preserved");
+    }
+
+    #[test]
+    fn media_href_checks_ignore_query_and_fragment() {
+        assert!(is_video_href("https://cdn.example.com/v/clip.mp4#t=0.5"));
+        assert!(is_media_href("https://cdn.example.com/p/pic.jpg#full"));
+        assert!(!is_video_href("https://cdn.example.com/p/pic.jpg"));
+        let out =
+            html_to_telegram_html(r#"<a href="https://cdn.example.com/p/pic.jpg#full">pic</a>"#);
+        assert!(
+            !out.contains("pic.jpg"),
+            "fragment media anchor must be stripped: {out}"
+        );
+    }
+
+    #[test]
+    fn rich_table_tokens_are_substituted_in_one_pass() {
+        let tables = vec!["T0".to_string(), "T1".to_string()];
+        let html = "\u{FFFE}TBL1\u{FFFE} \u{FFFE}TBL0\u{FFFE} \u{FFFE}TBL9\u{FFFE} \u{FFFE}TBLx\u{FFFE} \u{FFFE}";
+        assert_eq!(
+            substitute_table_tokens(html, &tables),
+            "T1 T0 \u{FFFE}TBL9\u{FFFE} \u{FFFE}TBLx\u{FFFE} \u{FFFE}"
+        );
+        assert_eq!(substitute_table_tokens("plain", &tables), "plain");
+        assert_eq!(substitute_table_tokens(html, &[]), html);
     }
 
     #[test]

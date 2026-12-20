@@ -240,8 +240,8 @@ async fn build_rich_file(
                         duration: f64::from(crate::media::clamp_duration(
                             item.duration.unwrap_or(0),
                         )),
-                        w: item.width as i32,
-                        h: item.height as i32,
+                        w: item.width.min(i32::MAX as u32) as i32,
+                        h: item.height.min(i32::MAX as u32) as i32,
                         preload_prefix_size: None,
                         video_start_ts: None,
                         video_codec: None,

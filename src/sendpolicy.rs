@@ -94,6 +94,7 @@ fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
         | Error::Security(_)
         | Error::BadMessage(_) => Ambiguous,
         Error::InvalidArgument(_) => Fatal,
+        Error::InvalidSession(_) => Auth,
         Error::Other(inner) => match inner.downcast_ref::<std::io::Error>() {
             Some(io) => io_class(io),
             None => Fatal,
@@ -354,6 +355,10 @@ mod tests {
             (rpc(400, "PEER_ID_INVALID", None), Fatal),
             (rpc(403, "CHAT_WRITE_FORBIDDEN", None), Fatal),
             (rpc(401, "AUTH_KEY_UNREGISTERED", None), Auth),
+            (
+                anyhow::Error::new(Error::InvalidSession("bad session")),
+                Auth,
+            ),
             (rpc(500, "INTERNAL", None), Ambiguous),
             (anyhow::Error::new(Error::Timeout), Ambiguous),
             (anyhow::Error::new(Error::Disconnected), Ambiguous),
@@ -419,6 +424,9 @@ mod tests {
         assert!(!is_auth_error(&rpc(403, "CHAT_WRITE_FORBIDDEN", None)));
         assert!(!is_auth_error(&rpc(400, "PEER_ID_INVALID", None)));
         assert!(!is_auth_error(&anyhow::Error::new(Error::Timeout)));
+        let session = anyhow::Error::new(Error::InvalidSession("bad session"));
+        assert!(is_auth_error(&session));
+        assert!(!counts_toward_send_disable(&session));
     }
 
     #[test]

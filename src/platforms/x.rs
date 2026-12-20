@@ -102,7 +102,7 @@ pub async fn fetch_x_user(
     let auth_token = match state.get_cookie("x").await {
         Some(c) if !c.trim().is_empty() => c,
         _ => anyhow::bail!(
-            "X feeds require an admin-configured login cookie (use the /cookies command)"
+            "X feeds require an admin-configured login credential (admin: configure it from the bot menu)"
         ),
     };
 
@@ -462,6 +462,24 @@ fn is_stale_ct0_response(body: &str) -> bool {
         || lower.contains("\"code\": 353")
 }
 
+fn is_timeline_fatal_error(err: &anyhow::Error) -> bool {
+    if let Some(pe) = err.downcast_ref::<crate::platforms::PlatformError>() {
+        return matches!(
+            pe,
+            crate::platforms::PlatformError::AuthExpired { .. }
+                | crate::platforms::PlatformError::RateLimited { .. }
+                | crate::platforms::PlatformError::SourceForbidden { .. }
+        );
+    }
+    if err.downcast_ref::<StaleCt0Error>().is_some()
+        || err.downcast_ref::<StaleQueryIdError>().is_some()
+    {
+        return true;
+    }
+    err.downcast_ref::<crate::fetcher::HttpStatusError>()
+        .is_some_and(|h| matches!(h.status, 401 | 403 | 429))
+}
+
 async fn gql_request(
     state: &AppState,
     auth_token: &str,
@@ -669,7 +687,7 @@ async fn fetch_user_tweets(
         .await
         {
             Ok(json) => json,
-            Err(e) if pages_fetched > 0 => {
+            Err(e) if pages_fetched > 0 && !is_timeline_fatal_error(&e) => {
                 tracing::warn!(
                     page = pages_fetched,
                     error = %e,
@@ -2215,5 +2233,37 @@ mod tests {
             "legacy": { "id_str": "123", "full_text": "hello" }
         });
         assert!(quote_renderable(&normal));
+    }
+
+    #[test]
+    fn later_page_typed_errors_are_fatal_but_generic_errors_stay_partial() {
+        let status = |code: u16| {
+            anyhow::Error::new(crate::fetcher::HttpStatusError {
+                status: code,
+                message: format!("HTTP {code}"),
+            })
+        };
+        assert!(is_timeline_fatal_error(&crate::platforms::rate_limited(
+            "X", 429
+        )));
+        assert!(is_timeline_fatal_error(&crate::platforms::auth_expired(
+            "X", "HTTP 401"
+        )));
+        assert!(is_timeline_fatal_error(
+            &crate::platforms::source_forbidden("X", 403, "blocked")
+        ));
+        assert!(is_timeline_fatal_error(&anyhow::Error::new(StaleCt0Error)));
+        assert!(is_timeline_fatal_error(&anyhow::Error::new(
+            StaleQueryIdError
+        )));
+        for code in [401, 403, 429] {
+            assert!(is_timeline_fatal_error(&status(code)), "HTTP {code}");
+        }
+        for code in [500, 502, 503] {
+            assert!(!is_timeline_fatal_error(&status(code)), "HTTP {code}");
+        }
+        assert!(!is_timeline_fatal_error(&anyhow::anyhow!(
+            "request failed: timed out"
+        )));
     }
 }

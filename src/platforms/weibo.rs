@@ -130,7 +130,9 @@ pub async fn fetch_weibo_user(
     let cookies = match state.get_cookie("weibo").await {
         Some(c) if !c.trim().is_empty() => c,
         _ => {
-            anyhow::bail!("weibo feeds require an admin-configured login cookie (/cookies command)")
+            anyhow::bail!(
+                "weibo feeds require an admin-configured login credential (admin: configure it from the bot menu)"
+            )
         }
     };
 
@@ -1756,6 +1758,13 @@ fn urlencoding(s: &str) -> String {
     out
 }
 
+fn hd_pixel_count(w: i64, h: i64) -> Option<i64> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    w.checked_mul(h)
+}
+
 async fn weibo_hd_from_desktop_api(state: &AppState, mid: &str, cookies: &str) -> Option<String> {
     let api = format!("https://weibo.com/ajax/statuses/show?id={}", mid);
     let resp = crate::httpfollow::get_follow_redirects(
@@ -1805,10 +1814,9 @@ async fn weibo_hd_from_desktop_api(state: &AppState, mid: &str, cookies: &str) -
         let w = pi.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
         let h = pi.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
         let bitrate = pi.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
-        let pixels = w * h;
-        if pixels == 0 {
+        let Some(pixels) = hd_pixel_count(w, h) else {
             continue;
-        }
+        };
         let better = match &best {
             None => true,
             Some((bp, bb, _)) => pixels > *bp || (pixels == *bp && bitrate > *bb),
@@ -2482,5 +2490,13 @@ mod tests {
         ));
         assert!(!is_weibo_media_url("https://evilweibo.com/x.jpg"));
         assert!(!is_weibo_media_url("https://notsinaimg.cn/x.jpg"));
+    }
+
+    #[test]
+    fn hd_pixel_count_rejects_non_positive_and_overflowing_dimensions() {
+        assert_eq!(hd_pixel_count(1920, 1080), Some(2_073_600));
+        assert_eq!(hd_pixel_count(0, 1080), None);
+        assert_eq!(hd_pixel_count(-1, 1080), None);
+        assert_eq!(hd_pixel_count(i64::MAX, 2), None);
     }
 }

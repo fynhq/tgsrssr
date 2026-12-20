@@ -248,7 +248,7 @@ impl MediaKind {
             return Self::Video;
         }
         let lower = url.to_lowercase();
-        let path_part = lower.split('?').next().unwrap_or(&lower);
+        let path_part = lower.split(['?', '#']).next().unwrap_or(&lower);
         const IMG: [&str; 12] = [
             ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".avif", ".heic", ".heif",
             ".tif", ".tiff",
@@ -265,7 +265,7 @@ impl MediaKind {
 
     fn ext(&self, mime: &str, url: &str) -> String {
         let lower = url.to_lowercase();
-        let path_part = lower.split('?').next().unwrap_or(&lower);
+        let path_part = lower.split(['?', '#']).next().unwrap_or(&lower);
         if let Some(dot) = path_part.rfind('.') {
             let ext: String = path_part[dot + 1..].chars().take(5).collect();
             if ext.chars().all(|c| c.is_ascii_alphanumeric()) && !ext.is_empty() {
@@ -297,7 +297,7 @@ impl MediaKind {
 
 fn is_placeholder_image(url: &str) -> bool {
     let lower = url.to_lowercase();
-    let path_part = lower.split('?').next().unwrap_or(&lower);
+    let path_part = lower.split(['?', '#']).next().unwrap_or(&lower);
     let file = path_part.rsplit('/').next().unwrap_or(path_part);
     ["placeholder", "default_pic", "default_cover"]
         .iter()
@@ -566,7 +566,7 @@ fn looks_like_gif(mime: &str, url: &str) -> bool {
     mime == "image/gif"
         || url
             .to_lowercase()
-            .split('?')
+            .split(['?', '#'])
             .next()
             .map(|p| p.ends_with(".gif"))
             .unwrap_or(false)
@@ -2161,8 +2161,21 @@ mod tests {
     fn looks_like_gif_matches_post_download_precedence() {
         assert!(looks_like_gif("image/gif", "https://e/x"));
         assert!(looks_like_gif("image/unknown", "https://e/X.GIF"));
+        assert!(looks_like_gif("image/unknown", "https://e/anim.gif#frame"));
         assert!(!looks_like_gif("image/gif/", "https://e/x"));
         assert!(!looks_like_gif("image/png", "https://e/x.gifv"));
+    }
+
+    #[test]
+    fn media_kind_ignores_url_fragment() {
+        assert_eq!(
+            MediaKind::from_mime_or_ext("", "https://e/clip.mp4#t=0.5"),
+            MediaKind::Video
+        );
+        assert_eq!(
+            MediaKind::from_mime_or_ext("image/unknown", "https://e/pic.webp#x"),
+            MediaKind::Image
+        );
     }
 
     #[test]
