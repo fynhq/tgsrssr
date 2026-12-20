@@ -220,6 +220,9 @@ async fn main() -> anyhow::Result<()> {
             let error = error.to_string();
             warn!(%error, "vaegram session storage failed");
         }
+        vaegram::enums::ClientEvent::ConnectFailed { dc, error, .. } => {
+            warn!(dc, error = %error, "telegram transfer connection failed");
+        }
         other => tracing::debug!(?other, "vaegram client event"),
     });
 

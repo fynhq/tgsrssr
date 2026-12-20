@@ -33,7 +33,8 @@ fn io_class(io: &std::io::Error) -> SendFailureClass {
     match io.kind() {
         std::io::ErrorKind::ConnectionRefused
         | std::io::ErrorKind::NetworkUnreachable
-        | std::io::ErrorKind::HostUnreachable => Retryable,
+        | std::io::ErrorKind::HostUnreachable
+        | std::io::ErrorKind::Other => Retryable,
         std::io::ErrorKind::TimedOut
         | std::io::ErrorKind::ConnectionReset
         | std::io::ErrorKind::ConnectionAborted
@@ -360,6 +361,10 @@ mod tests {
             (io_err(std::io::ErrorKind::ConnectionRefused), Retryable),
             (io_err(std::io::ErrorKind::ConnectionReset), Ambiguous),
             (io_err(std::io::ErrorKind::TimedOut), Ambiguous),
+            (
+                anyhow::Error::new(Error::Io(std::io::Error::other("proxy handshake failed"))),
+                Retryable,
+            ),
             (io_err(std::io::ErrorKind::NotFound), Fatal),
             (
                 anyhow::Error::new(Error::InvalidArgument("file id is empty")),
@@ -549,6 +554,7 @@ mod tests {
         }
         for err in [
             io_err(std::io::ErrorKind::ConnectionRefused),
+            anyhow::Error::new(Error::Io(std::io::Error::other("proxy handshake failed"))),
             rpc(500, "INTERNAL", None),
             rpc(420, "FLOOD_WAIT", Some(5)),
             rpc(400, "FILE_REFERENCE_EXPIRED", None),
@@ -580,6 +586,7 @@ mod tests {
             rpc(400, "FILE_REFERENCE_EXPIRED", None),
             rpc(400, "ENTITY_BOUNDS_INVALID", None),
             io_err(std::io::ErrorKind::ConnectionRefused),
+            anyhow::Error::new(Error::Io(std::io::Error::other("proxy handshake failed"))),
             anyhow::Error::new(Error::InvalidArgument("file id is empty")),
         ] {
             assert!(!is_ambiguous_send_error(&err), "{err:#}");

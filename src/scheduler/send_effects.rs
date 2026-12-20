@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn uncertain_msg_carries_channel_and_entry_link() {
         let msg = uncertain_msg(Lang::En, "My Channel", Some("https://example.com/post"));
-        assert!(msg.contains("Rich message delivery is uncertain"));
+        assert!(msg.contains("Message delivery is uncertain"));
         assert!(msg.contains("My Channel"));
         assert!(msg.contains("\nEntry: https://example.com/post"));
     }
