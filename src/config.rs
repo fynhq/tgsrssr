@@ -59,7 +59,8 @@ impl Config {
         let bot_proxy = std::env::var("BOT_PROXY").ok().filter(|s| !s.is_empty());
 
         let allowed_user_ids = parse_id_list("ALLOWED_USER_IDS");
-        let admin_user_id = validate_single_admin(parse_id_list("ADMIN_USER_IDS"))?;
+        let admin_user_id =
+            parse_admin_user_id(&std::env::var("ADMIN_USER_IDS").unwrap_or_default())?;
 
         let db_path = PathBuf::from(env_or("DB_PATH", "data/rss_bot.db"));
         let media_dir = PathBuf::from(env_or("MEDIA_DIR", "media"));
@@ -345,27 +346,31 @@ fn parse_id_list(key: &str) -> Vec<i64> {
     ids
 }
 
-fn validate_single_admin(ids: Vec<i64>) -> anyhow::Result<i64> {
-    match ids.len() {
-        1 if ids[0] > 0 => Ok(ids[0]),
-        1 => Err(anyhow::anyhow!(
-            "ADMIN_USER_IDS must be a positive Telegram user ID"
-        )),
-        0 => Err(anyhow::anyhow!(
-            "ADMIN_USER_IDS is required and must contain exactly one user ID"
-        )),
-        n => Err(anyhow::anyhow!(
-            "ADMIN_USER_IDS must contain exactly one user ID, got {}",
-            n
-        )),
+fn parse_admin_user_id(raw: &str) -> anyhow::Result<i64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        anyhow::bail!("ADMIN_USER_IDS is required and must contain exactly one user ID");
     }
+    if raw.contains(',') {
+        anyhow::bail!("ADMIN_USER_IDS must contain exactly one user ID without commas");
+    }
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("ADMIN_USER_IDS must be a positive numeric Telegram user ID");
+    }
+    let id: i64 = raw
+        .parse()
+        .map_err(|_| anyhow::anyhow!("ADMIN_USER_IDS is not a valid Telegram user ID"))?;
+    if id <= 0 {
+        anyhow::bail!("ADMIN_USER_IDS must be a positive Telegram user ID");
+    }
+    Ok(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        host_in_list, host_matches_exact, is_allowed_by_ids, parse_api_id, parse_bool,
-        validate_bot_token, validate_single_admin,
+        host_in_list, host_matches_exact, is_allowed_by_ids, parse_admin_user_id, parse_api_id,
+        parse_bool, parse_id_list, validate_bot_token,
     };
 
     #[test]
@@ -405,28 +410,41 @@ mod tests {
 
     #[test]
     fn single_admin_accepted() {
-        assert_eq!(validate_single_admin(vec![42]).unwrap(), 42);
+        assert_eq!(parse_admin_user_id("42").unwrap(), 42);
+        assert_eq!(parse_admin_user_id(" 42 ").unwrap(), 42);
     }
 
     #[test]
     fn empty_admin_rejected() {
-        let err = validate_single_admin(vec![]).unwrap_err().to_string();
+        let err = parse_admin_user_id("").unwrap_err().to_string();
         assert!(err.contains("required"), "unexpected message: {}", err);
+        assert!(parse_admin_user_id("   ").is_err());
     }
 
     #[test]
-    fn multiple_admins_rejected() {
-        let err = validate_single_admin(vec![1, 2]).unwrap_err().to_string();
-        assert!(err.contains("exactly one"), "unexpected message: {}", err);
-        assert!(err.contains("got 2"), "unexpected message: {}", err);
-    }
-
-    #[test]
-    fn non_positive_admin_rejected() {
-        for id in [0, -1] {
-            let err = validate_single_admin(vec![id]).unwrap_err().to_string();
-            assert!(err.contains("positive"), "unexpected message: {}", err);
+    fn admin_with_commas_or_invalid_tokens_rejected() {
+        for raw in ["42,", "42,43", "42,abc", "abc,42", "0,42"] {
+            let err = parse_admin_user_id(raw).unwrap_err().to_string();
+            assert!(err.contains("without commas"), "raw={raw:?} err={err}");
         }
+        for raw in ["abc", "42 43", "+42", "-1", "42.0"] {
+            let err = parse_admin_user_id(raw).unwrap_err().to_string();
+            assert!(err.contains("positive"), "raw={raw:?} err={err}");
+        }
+    }
+
+    #[test]
+    fn non_positive_or_overflowing_admin_rejected() {
+        for raw in ["0", "99999999999999999999999999"] {
+            assert!(parse_admin_user_id(raw).is_err(), "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn allowed_list_keeps_tolerant_parsing() {
+        std::env::set_var("__TGSRSSR_TEST_ALLOWED_IDS", " 7, bad, 0, 8 ");
+        assert_eq!(parse_id_list("__TGSRSSR_TEST_ALLOWED_IDS"), vec![7, 8]);
+        std::env::remove_var("__TGSRSSR_TEST_ALLOWED_IDS");
     }
 
     #[test]
