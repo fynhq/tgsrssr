@@ -35,6 +35,31 @@ pub async fn mark_entry_sent(
     Ok(())
 }
 
+pub async fn mark_entries_sent(
+    db: &Db,
+    chat_id: &str,
+    feed_url: &str,
+    entry_ids: &[String],
+) -> anyhow::Result<()> {
+    if entry_ids.is_empty() {
+        return Ok(());
+    }
+    let mut tx = super::begin_write(db).await?;
+    for chunk in entry_ids.chunks(300) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT OR IGNORE INTO sent_entries (chat_id, feed_url, entry_id) ",
+        );
+        qb.push_values(chunk, |mut row, entry_id| {
+            row.push_bind(chat_id)
+                .push_bind(feed_url)
+                .push_bind(entry_id);
+        });
+        qb.build().execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn cleanup_sent_entries(db: &Db, retention_days: i64) -> anyhow::Result<u64> {
     let result = sqlx::query(
         r#"DELETE FROM sent_entries

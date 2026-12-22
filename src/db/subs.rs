@@ -457,11 +457,14 @@ pub async fn reenable_due_auto_disabled(
 ) -> anyhow::Result<u64> {
     let mut tx = super::begin_write(db).await?;
     let send_heal: i64 = if allow_send_heal { 1 } else { 0 };
-    let select = format!(
-        "SELECT chat_id, feed_url FROM subscriptions WHERE {}",
+    let update = format!(
+        "UPDATE subscriptions
+           SET active = 1, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL, error_count = 0, last_error = NULL
+           WHERE {}
+           RETURNING chat_id, feed_url",
         auto_disabled_due_predicate("?1", "?2", "?3")
     );
-    let due: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(select))
+    let due: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(update))
         .bind(fetch_cooldown_minutes)
         .bind(send_cooldown_minutes)
         .bind(send_heal)
@@ -478,20 +481,8 @@ pub async fn reenable_due_auto_disabled(
                 .await?;
         }
     }
-    let update = format!(
-        "UPDATE subscriptions
-           SET active = 1, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL, error_count = 0, last_error = NULL
-           WHERE {}",
-        auto_disabled_due_predicate("?1", "?2", "?3")
-    );
-    let res = sqlx::query(sqlx::AssertSqlSafe(update))
-        .bind(fetch_cooldown_minutes)
-        .bind(send_cooldown_minutes)
-        .bind(send_heal)
-        .execute(&mut *tx)
-        .await?;
     tx.commit().await?;
-    Ok(res.rows_affected())
+    Ok(due.len() as u64)
 }
 
 pub async fn resume_all_subscriptions(db: &Db, chat_id: &str) -> anyhow::Result<u64> {
@@ -523,20 +514,14 @@ pub async fn resume_all_subscriptions(db: &Db, chat_id: &str) -> anyhow::Result<
 }
 
 pub async fn increment_error_count(db: &Db, sub_id: i64, error_msg: &str) -> anyhow::Result<i64> {
-    let mut tx = db.begin().await?;
-    sqlx::query(
-        "UPDATE subscriptions SET error_count = error_count + 1, last_error = ?, last_fetch_at = datetime('now') WHERE id = ?",
+    let row: Option<i64> = sqlx::query_scalar(
+        "UPDATE subscriptions SET error_count = error_count + 1, last_error = ?, last_fetch_at = datetime('now') WHERE id = ? RETURNING error_count",
     )
     .bind(error_msg)
     .bind(sub_id)
-    .execute(&mut *tx)
+    .fetch_optional(db)
     .await?;
-    let row = sqlx::query("SELECT error_count FROM subscriptions WHERE id = ?")
-        .bind(sub_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(row.map(|r| r.get::<i64, _>("error_count")).unwrap_or(0))
+    Ok(row.unwrap_or(0))
 }
 
 pub async fn reset_error_count(db: &Db, sub_id: i64) -> anyhow::Result<()> {

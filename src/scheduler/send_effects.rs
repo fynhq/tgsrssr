@@ -234,7 +234,8 @@ pub(super) async fn apply_send_success(
     outcome: &push::SendOutcome,
     extras: &SendSuccessExtras<'_>,
     mark_log: &'static str,
-) {
+) -> bool {
+    let mut marked = true;
     for effect in success_effect_plan(outcome, extras) {
         match effect {
             SendSuccessEffect::NotifyUncertain => ctx.notify_uncertain(outcome).await,
@@ -273,6 +274,7 @@ pub(super) async fn apply_send_success(
                 // Keep the outbox row when the dedup mark fails: a bounded retry beats an
                 // untracked entry the next fetch cycle could replay indefinitely.
                 if !ctx.record_and_mark_sent(outcome, mark_log).await {
+                    marked = false;
                     break;
                 }
             }
@@ -294,6 +296,7 @@ pub(super) async fn apply_send_success(
             }
         }
     }
+    marked
 }
 
 #[cfg(test)]

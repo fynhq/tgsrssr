@@ -24,6 +24,13 @@ pub struct OutboxRow {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxInsertOutcome {
+    Inserted,
+    Duplicate,
+    Rejected,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn outbox_insert(
     db: &Db,
@@ -41,19 +48,30 @@ pub async fn outbox_insert(
     author: Option<&str>,
     next_retry_at: i64,
     created_at: i64,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<OutboxInsertOutcome> {
+    let mut tx = super::begin_write(db).await?;
+    let eligible: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1
+             FROM chats ch
+             JOIN subscriptions s ON s.chat_id = ch.chat_id AND s.feed_url = ?2
+            WHERE ch.chat_id = ?1 AND ch.enabled = 1 AND s.active = 1
+         )",
+    )
+    .bind(chat_id)
+    .bind(feed_url)
+    .fetch_one(&mut *tx)
+    .await?;
+    if eligible == 0 {
+        tx.commit().await?;
+        return Ok(OutboxInsertOutcome::Rejected);
+    }
     let result = sqlx::query(
         r#"INSERT OR IGNORE INTO outbox
              (chat_id, feed_url, entry_id, feed_title, entry_json, media_json, meta_json,
               content_mode, source_display, link_preview, caption_above_media, author,
               next_retry_at, created_at)
-           SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
-            WHERE EXISTS (
-              SELECT 1
-                FROM chats ch
-                JOIN subscriptions s ON s.chat_id = ch.chat_id AND s.feed_url = ?2
-               WHERE ch.chat_id = ?1 AND ch.enabled = 1 AND s.active = 1
-            )"#,
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"#,
     )
     .bind(chat_id)
     .bind(feed_url)
@@ -69,9 +87,15 @@ pub async fn outbox_insert(
     .bind(author)
     .bind(next_retry_at)
     .bind(created_at)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(result.rows_affected() > 0)
+    let outcome = if result.rows_affected() > 0 {
+        OutboxInsertOutcome::Inserted
+    } else {
+        OutboxInsertOutcome::Duplicate
+    };
+    tx.commit().await?;
+    Ok(outcome)
 }
 
 pub async fn outbox_due_ids(

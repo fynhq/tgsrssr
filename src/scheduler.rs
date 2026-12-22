@@ -456,21 +456,28 @@ enum FeedStatus {
     Skipped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryCheck {
+    Handled,
+    NotHandled,
+    MarkFailed,
+}
+
 async fn entry_already_handled(
     state: &AppState,
     chat_id: &str,
     feed_url: &str,
     entry_id: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<EntryCheck> {
     let (sent, queued) = db::entry_dedup_state(&state.db, chat_id, feed_url, entry_id).await?;
     if sent || queued {
-        return Ok(true);
+        return Ok(EntryCheck::Handled);
     }
     if state
         .is_delivered_unmarked(chat_id, feed_url, entry_id)
         .await
     {
-        match db::mark_entry_sent(&state.db, chat_id, feed_url, entry_id).await {
+        return match db::mark_entry_sent(&state.db, chat_id, feed_url, entry_id).await {
             Ok(()) => {
                 state
                     .forget_delivered_unmarked(chat_id, feed_url, entry_id)
@@ -481,18 +488,21 @@ async fn entry_already_handled(
                     entry_id = entry_id,
                     "marked previously delivered entry"
                 );
+                Ok(EntryCheck::Handled)
             }
-            Err(e) => warn!(
-                chat_id = chat_id,
-                feed = %feed_url,
-                entry_id = entry_id,
-                error = %e,
-                "previously delivered entry still unmarked; skipping resend"
-            ),
-        }
-        return Ok(true);
+            Err(e) => {
+                warn!(
+                    chat_id = chat_id,
+                    feed = %feed_url,
+                    entry_id = entry_id,
+                    error = %e,
+                    "previously delivered entry still unmarked; deferring headers"
+                );
+                Ok(EntryCheck::MarkFailed)
+            }
+        };
     }
-    Ok(false)
+    Ok(EntryCheck::NotHandled)
 }
 
 struct SendFailureCtx<'a> {
@@ -564,9 +574,9 @@ async fn handle_send_failure(ctx: &SendFailureCtx<'_>) -> anyhow::Result<policy:
         );
     }
     let failures = if sendpolicy::counts_toward_send_disable(e) {
-        bump_send_failure(state, cfg).await
+        bump_send_failure(ctx).await
     } else {
-        0
+        None
     };
 
     let queued = match db::outbox_count_for_feed(&state.db, &cfg.chat_id, &cfg.feed_url).await {
@@ -650,7 +660,7 @@ async fn handle_send_failure(ctx: &SendFailureCtx<'_>) -> anyhow::Result<policy:
     )
     .await
     {
-        Ok(true) => {
+        Ok(db::OutboxInsertOutcome::Inserted) => {
             let msg = push_fail_msg(
                 lang,
                 i18n::t(lang, "notif_queued"),
@@ -687,8 +697,17 @@ async fn handle_send_failure(ctx: &SendFailureCtx<'_>) -> anyhow::Result<policy:
                 .await;
             }
         }
-        Ok(false) => {
+        Ok(db::OutboxInsertOutcome::Duplicate) => {
             debug!(feed = %cfg.feed_url, entry_id = %eid, "already in outbox, skipping notice");
+        }
+        Ok(db::OutboxInsertOutcome::Rejected) => {
+            warn!(feed = %cfg.feed_url, entry_id = %eid, "outbox rejected entry: source paused or chat disabled; deferring headers");
+            let action = disable_after_send_failures(ctx, failures, &err_str).await;
+            return Ok(if action == policy::FlowAction::Continue {
+                policy::FlowAction::DeferContinue
+            } else {
+                action
+            });
         }
         Err(insert_err) => {
             error!(feed = %cfg.feed_url, error = %insert_err, "outbox insert failed, marking sent");
@@ -725,6 +744,13 @@ struct MediaGateCtx<'a> {
     entry_id: &'a str,
     prepared: &'a crate::media::PreparedMedia,
     mode: ContentMode,
+}
+
+async fn clear_media_retry_key(state: &AppState, cfg: &db::EffectiveConfig, entry_id: &str) {
+    let key = db::setting_key::media_dl_fail(&cfg.chat_id, &cfg.feed_url, entry_id);
+    if let Err(e) = db::delete_setting(&state.db, &key).await {
+        warn!(entry_id = %entry_id, feed = %cfg.feed_url, error = %e, "media_dl_fail key cleanup failed");
+    }
 }
 
 async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
@@ -782,7 +808,7 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
                         &entry_link,
                     );
                     notify_owner_html(bot, state, &cfg.chat_id, &msg).await;
-                    db::delete_setting(&state.db, &retry_key).await.ok();
+                    clear_media_retry_key(state, cfg, eid).await;
                     db::mark_entry_sent(&state.db, &cfg.chat_id, &cfg.feed_url, eid).await?;
                     return Ok(MediaGateAction::Continue);
                 }
@@ -843,6 +869,7 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
             )
             .await;
         }
+        clear_media_retry_key(state, cfg, eid).await;
         db::mark_entry_sent(&state.db, &cfg.chat_id, &cfg.feed_url, eid).await?;
         return Ok(MediaGateAction::Continue);
     }
@@ -870,7 +897,7 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
             }
             policy::MediaRetryStep::Degrade { fail_count } => {
                 warn!(entry_id = %eid, feed = %cfg.feed_url, count = fail_count, "media download retries exhausted, degrading entry");
-                db::delete_setting(&state.db, &retry_key).await.ok();
+                clear_media_retry_key(state, cfg, eid).await;
                 dl_retry_note = i18n::fill(
                     i18n::t(lang, "notif_dl_retried"),
                     &[&fail_count.to_string()],
@@ -886,8 +913,7 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
     }
 
     if ctx.mode == ContentMode::MediaOnly || !prepared.download_failed {
-        let retry_key = db::setting_key::media_dl_fail(&cfg.chat_id, &cfg.feed_url, eid);
-        db::delete_setting(&state.db, &retry_key).await.ok();
+        clear_media_retry_key(state, cfg, eid).await;
     }
     Ok(MediaGateAction::Proceed { dl_retry_note })
 }
@@ -956,14 +982,29 @@ async fn handle_fetch_failure(
                 warn!(
                     feed = %sub.feed_url,
                     error = %e,
-                    "auto_disable_notified read failed, skipping notice this round"
+                    "auto_disable_notified read failed, attempting notice"
                 );
-                true
+                false
             }
         };
         if !already_notified {
-            if let Err(e) = db::set_setting(&state.db, &notify_key, "1").await {
-                warn!(feed = %sub.feed_url, error = %e, "auto_disable_notified write failed");
+            match db::set_feed_setting_guarded(
+                &state.db,
+                &notify_key,
+                "1",
+                sub.id,
+                &sub.chat_id,
+                &sub.feed_url,
+            )
+            .await
+            {
+                Ok(false) => return Ok(()),
+                Ok(true) => {}
+                Err(e) => warn!(
+                    feed = %sub.feed_url,
+                    error = %e,
+                    "auto_disable_notified write failed"
+                ),
             }
             let name = sub
                 .feed_title
@@ -1067,8 +1108,9 @@ async fn prepare_entry_for_send(
     let oversized = prepared.oversized_videos.clone();
 
     match entry_already_handled(state, &cfg.chat_id, &cfg.feed_url, eid).await {
-        Ok(true) => return Ok(Err(policy::FlowAction::Continue)),
-        Ok(false) => {}
+        Ok(EntryCheck::Handled) => return Ok(Err(policy::FlowAction::Continue)),
+        Ok(EntryCheck::MarkFailed) => return Ok(Err(policy::FlowAction::DeferBreak)),
+        Ok(EntryCheck::NotHandled) => {}
         Err(e) => {
             warn!(
                 feed = %cfg.feed_url,
@@ -1128,6 +1170,14 @@ struct SendAndHandleCtx<'a> {
     notify_oversized: bool,
     oversized: &'a [crate::media::OversizedVideo],
     dl_retry_note: &'a str,
+}
+
+fn success_persistence_action(marked: bool) -> policy::FlowAction {
+    if marked {
+        policy::FlowAction::Continue
+    } else {
+        policy::FlowAction::DeferContinue
+    }
 }
 
 async fn send_and_handle(ctx: &SendAndHandleCtx<'_>) -> anyhow::Result<policy::FlowAction> {
@@ -1192,7 +1242,7 @@ async fn send_and_handle(ctx: &SendAndHandleCtx<'_>) -> anyhow::Result<policy::F
                 chat_title,
                 lang,
             };
-            apply_send_success(
+            let marked = apply_send_success(
                 &effects,
                 &send_outcome,
                 &SendSuccessExtras {
@@ -1205,10 +1255,10 @@ async fn send_and_handle(ctx: &SendAndHandleCtx<'_>) -> anyhow::Result<policy::F
                     dl_retry_note,
                     outbox_row_id: None,
                 },
-                "mark_entry_sent failed after successful delivery (may re-push next cycle)",
+                "mark_entry_sent failed after successful delivery (will retry without resending)",
             )
             .await;
-            Ok(policy::FlowAction::Continue)
+            Ok(success_persistence_action(marked))
         }
         Err(e) => {
             let failure = SendFailureCtx {
@@ -1522,9 +1572,13 @@ async fn process_feed(
                 );
             }
             let mut deferred = selection.deferred;
-            for eid in &selection.filtered_ids {
-                db::mark_entry_sent(&state.db, &cfg.chat_id, &cfg.feed_url, eid).await?;
-            }
+            db::mark_entries_sent(
+                &state.db,
+                &cfg.chat_id,
+                &cfg.feed_url,
+                &selection.filtered_ids,
+            )
+            .await?;
             let pending = selection.entries;
             drop(known_sent);
             drop(outbox_ids);
@@ -1541,11 +1595,15 @@ async fn process_feed(
                 }
                 let eid = fetcher::entry_id(entry);
                 match entry_already_handled(state, &cfg.chat_id, &cfg.feed_url, &eid).await {
-                    Ok(true) => {
+                    Ok(EntryCheck::Handled) => {
                         debug!(feed = %cfg.feed_url, entry_id = %eid, "entry already handled, skipping");
                         continue;
                     }
-                    Ok(false) => {}
+                    Ok(EntryCheck::MarkFailed) => {
+                        deferred = true;
+                        break;
+                    }
+                    Ok(EntryCheck::NotHandled) => {}
                     Err(e) => {
                         warn!(
                             feed = %cfg.feed_url,
@@ -1831,35 +1889,45 @@ fn migrated_chat_id_from_error(e: &anyhow::Error) -> Option<String> {
     Some(vaegram::utils::get_channel_id(i64::from(channel_id)).to_string())
 }
 
-async fn bump_send_failure(state: &AppState, cfg: &db::EffectiveConfig) -> i64 {
-    let key = db::setting_key::send_fail(&cfg.chat_id, &cfg.feed_url);
-    let stored = match db::get_setting_i64(&state.db, &key).await {
-        Ok(v) => v,
+async fn bump_send_failure(ctx: &SendFailureCtx<'_>) -> Option<i64> {
+    let cfg = ctx.cfg;
+    match db::bump_send_failure(
+        &ctx.state.db,
+        ctx.sub.id,
+        &cfg.chat_id,
+        &cfg.feed_url,
+        MAX_SEND_FAILURES,
+    )
+    .await
+    {
+        Ok(count) => count,
         Err(e) => {
-            warn!(feed = %cfg.feed_url, error = %e, "send-failure counter read failed");
-            return 0;
+            warn!(feed = %cfg.feed_url, error = %e, "send-failure counter update failed");
+            None
         }
-    };
-    let count = stored.saturating_add(1);
-    if let Err(e) = db::set_setting(&state.db, &key, &count.to_string()).await {
-        warn!(feed = %cfg.feed_url, error = %e, "send-failure counter write failed");
-        return 0;
     }
-    count
 }
 
 async fn disable_after_send_failures(
     ctx: &SendFailureCtx<'_>,
-    failures: i64,
+    failures: Option<i64>,
     err_str: &str,
 ) -> policy::FlowAction {
-    if failures < MAX_SEND_FAILURES {
+    if failures.is_none() {
         return policy::FlowAction::Continue;
     }
     let state = ctx.state;
     let cfg = ctx.cfg;
-    match db::auto_disable_subscription(&state.db, ctx.sub.id, db::DisableReason::Send).await {
-        Ok(true) => {
+    match db::disable_subscription_if_send_failures_reached(
+        &state.db,
+        ctx.sub.id,
+        &cfg.chat_id,
+        &cfg.feed_url,
+        MAX_SEND_FAILURES,
+    )
+    .await
+    {
+        Ok(Some(failures)) => {
             let name = if ctx.feed_title.is_empty() {
                 &cfg.feed_url
             } else {
@@ -1878,7 +1946,7 @@ async fn disable_after_send_failures(
             );
             policy::FlowAction::DeferBreak
         }
-        Ok(false) => policy::FlowAction::Continue,
+        Ok(None) => policy::FlowAction::Continue,
         Err(e) => {
             warn!(feed = %cfg.feed_url, error = %e, "failed to auto-disable after send failures");
             policy::FlowAction::Continue
@@ -1891,6 +1959,21 @@ async fn clear_send_failure(state: &AppState, chat_id: &str, feed_url: &str) {
         db::delete_setting(&state.db, &db::setting_key::send_fail(chat_id, feed_url)).await
     {
         debug!(feed = %feed_url, error = %e, "failed to clear send-failure counter");
+    }
+}
+
+async fn drop_outbox_row(state: &AppState, row_id: i64) {
+    match db::outbox_delete(&state.db, row_id).await {
+        Ok(()) => {
+            if let Err(e) =
+                db::delete_setting(&state.db, &db::setting_key::outbox_media_lost(row_id)).await
+            {
+                warn!(row_id, error = %e, "outbox: failed to clear media-lost flag");
+            }
+        }
+        Err(e) => {
+            warn!(row_id, error = %e, "outbox: failed to delete entry; keeping related flags")
+        }
     }
 }
 
@@ -1934,12 +2017,7 @@ async fn abandon_outbox_row(
         entry_link.as_deref().unwrap_or(""),
     );
     notify_owner_html(bot, state, &row.chat_id, &msg).await;
-    if let Err(e) = db::outbox_delete(&state.db, row.id).await {
-        warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to delete abandoned entry");
-    }
-    db::delete_setting(&state.db, &db::setting_key::outbox_media_lost(row.id))
-        .await
-        .ok();
+    drop_outbox_row(state, row.id).await;
     true
 }
 
@@ -2102,9 +2180,7 @@ async fn run_outbox_retry(
         match db::is_entry_sent(&state.db, &row.chat_id, &row.feed_url, &row.entry_id).await {
             Ok(true) => {
                 info!(entry_id = %row.entry_id, feed = %row.feed_url, "outbox entry already sent, dropping");
-                if let Err(e) = db::outbox_delete(&state.db, row.id).await {
-                    warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to delete entry");
-                }
+                drop_outbox_row(state, row.id).await;
                 dropped += 1;
                 continue;
             }
@@ -2213,9 +2289,7 @@ async fn run_outbox_retry(
             Ok(id) => id,
             Err(_) => {
                 warn!(chat_id = %row.chat_id, entry_id = %row.entry_id, "outbox: invalid chat_id, dropping entry");
-                if let Err(e) = db::outbox_delete(&state.db, row.id).await {
-                    warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to delete entry");
-                }
+                drop_outbox_row(state, row.id).await;
                 dropped += 1;
                 continue;
             }
@@ -2225,9 +2299,7 @@ async fn run_outbox_retry(
         match db::is_entry_sent(&state.db, &row.chat_id, &row.feed_url, &row.entry_id).await {
             Ok(true) => {
                 info!(entry_id = %row.entry_id, feed = %row.feed_url, "outbox entry sent between fetch and send, dropping");
-                if let Err(e) = db::outbox_delete(&state.db, row.id).await {
-                    warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to delete entry");
-                }
+                drop_outbox_row(state, row.id).await;
                 dropped += 1;
                 continue;
             }
@@ -2249,12 +2321,7 @@ async fn run_outbox_retry(
                         .forget_delivered_unmarked(&row.chat_id, &row.feed_url, &row.entry_id)
                         .await;
                     info!(entry_id = %row.entry_id, feed = %row.feed_url, "outbox entry previously delivered; marked sent and dropped");
-                    if let Err(e) = db::outbox_delete(&state.db, row.id).await {
-                        warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to delete entry");
-                    }
-                    db::delete_setting(&state.db, &db::setting_key::outbox_media_lost(row.id))
-                        .await
-                        .ok();
+                    drop_outbox_row(state, row.id).await;
                     dropped += 1;
                 }
                 Err(e) => {
@@ -2349,7 +2416,7 @@ async fn run_outbox_retry(
                     chat_title: &chat_title,
                     lang,
                 };
-                apply_send_success(
+                let _ = apply_send_success(
                     &effects,
                     &send_outcome,
                     &SendSuccessExtras {
@@ -2410,7 +2477,7 @@ async fn run_outbox_retry(
                         chat_title: &chat_title,
                         lang,
                     };
-                    apply_send_success(
+                    let _ = apply_send_success(
                         &effects,
                         &outcome,
                         &SendSuccessExtras {
@@ -2471,12 +2538,7 @@ async fn run_outbox_retry(
         };
         match db::is_entry_sent(&state.db, &row.chat_id, &row.feed_url, &row.entry_id).await {
             Ok(true) => {
-                if let Err(e) = db::outbox_delete(&state.db, row.id).await {
-                    warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to delete entry");
-                }
-                db::delete_setting(&state.db, &db::setting_key::outbox_media_lost(row.id))
-                    .await
-                    .ok();
+                drop_outbox_row(state, row.id).await;
                 dropped += 1;
                 continue;
             }
@@ -2551,6 +2613,18 @@ mod tests {
             &anyhow::anyhow!(weibo_missing),
             weibo_missing
         ));
+    }
+
+    #[test]
+    fn delivered_but_unpersisted_defers_header_updates() {
+        assert_eq!(
+            success_persistence_action(true),
+            policy::FlowAction::Continue
+        );
+        assert_eq!(
+            success_persistence_action(false),
+            policy::FlowAction::DeferContinue
+        );
     }
 
     #[test]

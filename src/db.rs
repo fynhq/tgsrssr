@@ -569,6 +569,180 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guarded_feed_setting_requires_matching_subscription_generation() {
+        let pool = test_pool().await;
+        insert_chat(&pool, "1", "7", 1).await;
+        insert_sub(&pool, "1", "https://example.com/feed", None).await;
+        let sub_id: i64 = sqlx::query_scalar("SELECT id FROM subscriptions LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let key = setting_key::auto_disable_notified("1", "https://example.com/feed");
+        assert!(set_feed_setting_guarded(
+            &pool,
+            &key,
+            "1",
+            sub_id,
+            "1",
+            "https://example.com/feed"
+        )
+        .await
+        .unwrap());
+        sqlx::query("UPDATE subscriptions SET active = 0 WHERE id = ?")
+            .bind(sub_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(set_feed_setting_guarded(
+            &pool,
+            &key,
+            "1",
+            sub_id,
+            "1",
+            "https://example.com/feed"
+        )
+        .await
+        .unwrap());
+        assert!(!set_feed_setting_guarded(
+            &pool,
+            &key,
+            "1",
+            sub_id,
+            "other-chat",
+            "https://example.com/feed"
+        )
+        .await
+        .unwrap());
+        delete_subscription(&pool, sub_id).await.unwrap();
+        assert!(!set_feed_setting_guarded(
+            &pool,
+            &key,
+            "1",
+            sub_id,
+            "1",
+            "https://example.com/feed"
+        )
+        .await
+        .unwrap());
+        insert_sub(&pool, "1", "https://example.com/feed", None).await;
+        assert!(!set_feed_setting_guarded(
+            &pool,
+            &key,
+            "1",
+            sub_id,
+            "1",
+            "https://example.com/feed"
+        )
+        .await
+        .unwrap());
+    }
+
+    #[tokio::test]
+    async fn send_failure_bump_is_atomic_and_disable_rechecks_count() {
+        let pool = test_pool().await;
+        insert_chat(&pool, "1", "7", 1).await;
+        insert_sub(&pool, "1", "https://example.com/feed", None).await;
+        let sub_id: i64 = sqlx::query_scalar("SELECT id FROM subscriptions LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let key = setting_key::send_fail("1", "https://example.com/feed");
+        for expected in [Some(1), Some(2), Some(3), Some(3)] {
+            assert_eq!(
+                bump_send_failure(&pool, sub_id, "1", "https://example.com/feed", 3)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        delete_setting(&pool, &key).await.unwrap();
+        assert_eq!(
+            disable_subscription_if_send_failures_reached(
+                &pool,
+                sub_id,
+                "1",
+                "https://example.com/feed",
+                3,
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        let (active, auto): (i64, i64) =
+            sqlx::query_as("SELECT active, auto_disabled FROM subscriptions WHERE id = ?")
+                .bind(sub_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((active, auto), (1, 0));
+
+        for _ in 0..3 {
+            bump_send_failure(&pool, sub_id, "1", "https://example.com/feed", 3)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            disable_subscription_if_send_failures_reached(
+                &pool,
+                sub_id,
+                "1",
+                "https://example.com/feed",
+                3,
+            )
+            .await
+            .unwrap(),
+            Some(3)
+        );
+        let (active, auto, reason): (i64, i64, Option<String>) = sqlx::query_as(
+            "SELECT active, auto_disabled, disable_reason FROM subscriptions WHERE id = ?",
+        )
+        .bind(sub_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((active, auto, reason.as_deref()), (0, 1, Some("send")));
+        delete_subscription(&pool, sub_id).await.unwrap();
+        assert_eq!(
+            bump_send_failure(&pool, sub_id, "1", "https://example.com/feed", 3)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_entries_sent_writes_in_chunks_and_is_idempotent() {
+        let pool = test_pool().await;
+        let mut ids: Vec<String> = (0..305).map(|i| format!("e{i}")).collect();
+        ids.push("e0".to_string());
+        mark_entries_sent(&pool, "1", "https://example.com/feed", &ids)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sent_entries")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 305);
+        mark_entries_sent(&pool, "1", "https://example.com/feed", &ids)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sent_entries")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 305);
+        assert!(
+            is_entry_sent(&pool, "1", "https://example.com/feed", "e304")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            increment_error_count(&pool, 999, "missing").await.unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn trim_sent_messages_keeps_newest_rows() {
         let pool = test_pool().await;
         for mid in 1..=3 {
@@ -808,7 +982,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let inserted = outbox_insert(
+        let outcome = outbox_insert(
             &pool,
             "1",
             "https://example.com/paused",
@@ -827,11 +1001,46 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!inserted);
+        assert_eq!(outcome, OutboxInsertOutcome::Rejected);
         assert!(outbox_entry_ids(&pool, "1", "https://example.com/paused")
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn outbox_insert_distinguishes_inserted_and_duplicate() {
+        let pool = test_pool().await;
+        insert_chat(&pool, "1", "7", 1).await;
+        insert_sub(&pool, "1", "https://example.com/feed", None).await;
+        let insert = || async {
+            outbox_insert(
+                &pool,
+                "1",
+                "https://example.com/feed",
+                "e1",
+                "Feed",
+                "{}",
+                "[]",
+                "",
+                "title_link",
+                "source",
+                true,
+                false,
+                None,
+                0,
+                0,
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(insert().await, OutboxInsertOutcome::Inserted);
+        assert_eq!(insert().await, OutboxInsertOutcome::Duplicate);
+        sqlx::query("UPDATE chats SET enabled = 0 WHERE chat_id = '1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(insert().await, OutboxInsertOutcome::Rejected);
     }
 
     #[tokio::test]
