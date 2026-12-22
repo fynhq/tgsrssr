@@ -1174,11 +1174,10 @@ fn tweet_full_text(result: &Value) -> String {
 
 fn append_quote_block(body: &mut String, result: &Value, prefix: &str) {
     let result = unwrap_tweet_result(result);
-    if !quote_renderable(result) {
+    let Some(text) = prepared_quote_text(result) else {
         return;
-    }
+    };
     let legacy = &result["legacy"];
-    let text = tweet_full_text(result);
     let screen = screen_name_opt(result);
     let mut mentions = extract_mention_names(result);
     if let Some(s) = screen {
@@ -1282,17 +1281,17 @@ fn tweet_to_entry(
     )))
 }
 
-fn quote_renderable(tr: &Value) -> bool {
+fn prepared_quote_text(tr: &Value) -> Option<String> {
     let legacy = &tr["legacy"];
     if !legacy.is_object() {
-        return false;
+        return None;
     }
     let has_id = legacy["id_str"].as_str().is_some_and(|s| !s.is_empty())
         || tr["rest_id"].as_str().is_some_and(|s| !s.is_empty());
-    let has_text = !tweet_full_text(tr).trim().is_empty();
+    let text = tweet_full_text(tr);
     let has_media =
         legacy["extended_entities"]["media"].is_array() || legacy["entities"]["media"].is_array();
-    has_id && (has_text || has_media)
+    (has_id && (!text.trim().is_empty() || has_media)).then_some(text)
 }
 
 fn screen_name_opt(tweet_result: &Value) -> Option<&str> {
@@ -2227,12 +2226,12 @@ mod tests {
             "__typename": "TweetTombstone",
             "tombstone": { "text": { "text": "This Tweet is unavailable" } }
         });
-        assert!(!quote_renderable(unwrap_tweet_result(&tombstone)));
+        assert!(prepared_quote_text(unwrap_tweet_result(&tombstone)).is_none());
         let normal: Value = serde_json::json!({
             "rest_id": "123",
             "legacy": { "id_str": "123", "full_text": "hello" }
         });
-        assert!(quote_renderable(&normal));
+        assert_eq!(prepared_quote_text(&normal).as_deref(), Some("hello"));
     }
 
     #[test]

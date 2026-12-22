@@ -687,11 +687,14 @@ fn is_http_scheme(url: &str) -> bool {
         || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
 }
 
-pub fn extract_media_urls(
+type MediaCandidate = (String, MediaKind, String, bool, Option<String>);
+
+fn extract_media_and_posters(
     entry: &Entry,
     meta: Option<&crate::entrymeta::EntryMeta>,
-) -> Vec<(String, MediaKind, String, bool, Option<String>)> {
-    let mut out: Vec<(String, MediaKind, String, bool, Option<String>)> = Vec::new();
+) -> (Vec<MediaCandidate>, Vec<(String, String)>) {
+    let mut out: Vec<MediaCandidate> = Vec::new();
+    let mut posters: Vec<(String, String)> = Vec::new();
     let mut push = |url: String, mime: String, is_rt: bool, owner_mid: Option<String>| {
         let url = absolutize_media_url(entry, &url);
         if url.is_empty()
@@ -725,11 +728,22 @@ pub fn extract_media_urls(
     if !body.is_empty() {
         for caps in RE_VIDEO_BLOCK.captures_iter(body) {
             let block = caps.get(0).unwrap().as_str();
-            let url = RE_SOURCE_SRC
+            let src = RE_SOURCE_SRC
                 .captures(block)
                 .or_else(|| RE_VIDEO_SRC.captures(block))
                 .map(|c| crate::htmltext::unescape_html(&c[1]));
-            if let Some(url) = url {
+            if let Some(poster_caps) = RE_VIDEO_POSTER.captures(block) {
+                if let Some(src) = src.as_deref() {
+                    let poster = crate::htmltext::unescape_html(&poster_caps[1]);
+                    if !poster.is_empty() && !src.is_empty() {
+                        posters.push((
+                            absolutize_media_url(entry, src),
+                            absolutize_media_url(entry, &poster),
+                        ));
+                    }
+                }
+            }
+            if let Some(url) = src {
                 let abs = absolutize_media_url(entry, &url);
                 let owner_mid = media_enrich_for(&abs)
                     .and_then(|e| e.video_owner_mid)
@@ -784,36 +798,20 @@ pub fn extract_media_urls(
         }
     }
 
-    out
+    (out, posters)
 }
 
-pub fn extract_video_posters(entry: &Entry) -> Vec<(String, String)> {
-    let body = crate::fetcher::entry_body_source(entry);
-    if body.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for caps in RE_VIDEO_BLOCK.captures_iter(body) {
-        let block = caps.get(0).unwrap().as_str();
-        let poster = match RE_VIDEO_POSTER.captures(block) {
-            Some(pc) => crate::htmltext::unescape_html(&pc[1]),
-            None => continue,
-        };
-        let src = if let Some(sc) = RE_SOURCE_SRC.captures(block) {
-            crate::htmltext::unescape_html(&sc[1])
-        } else if let Some(vc) = RE_VIDEO_SRC.captures(block) {
-            crate::htmltext::unescape_html(&vc[1])
-        } else {
-            continue;
-        };
-        if !poster.is_empty() && !src.is_empty() {
-            out.push((
-                absolutize_media_url(entry, &src),
-                absolutize_media_url(entry, &poster),
-            ));
-        }
-    }
-    out
+#[cfg(test)]
+fn extract_media_urls(
+    entry: &Entry,
+    meta: Option<&crate::entrymeta::EntryMeta>,
+) -> Vec<MediaCandidate> {
+    extract_media_and_posters(entry, meta).0
+}
+
+#[cfg(test)]
+fn extract_video_posters(entry: &Entry) -> Vec<(String, String)> {
+    extract_media_and_posters(entry, None).1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -877,13 +875,12 @@ pub async fn prepare_entry_media(
     allow_trusted_private: bool,
 ) -> PreparedMedia {
     let mut out = PreparedMedia::default();
-    let candidates = extract_media_urls(entry, meta);
+    let (candidates, posters) = extract_media_and_posters(entry, meta);
     if candidates.is_empty() {
         return out;
     }
 
-    let poster_map: std::collections::HashMap<String, String> =
-        extract_video_posters(entry).into_iter().collect();
+    let poster_map: std::collections::HashMap<String, String> = posters.into_iter().collect();
 
     // Media archive dirs and cleanup cutoffs must use UTC; mixed clocks leak or delete the wrong files.
     let outbound = match ensure_outbound_dir(&state.config.media_dir) {
@@ -1800,6 +1797,49 @@ mod tests {
             urls
         );
         assert!(urls[0].0.contains("tvax2.sinaimg.cn"));
+    }
+
+    #[test]
+    fn video_posters_follow_source_priority_and_preserve_order() {
+        let body = concat!(
+            r#"<video src="https://cdn.example.com/a.mp4" poster="https://cdn.example.com/p1.jpg"></video>"#,
+            r#"<video src="https://cdn.example.com/a.mp4" poster="https://cdn.example.com/p2.jpg"></video>"#,
+            r#"<video src="https://cdn.example.com/a.mp4"></video>"#,
+            r#"<video poster="https://cdn.example.com/p3.jpg"><source src="https://cdn.example.com/b.mp4"></video>"#,
+        );
+        let entry = entry_with_body(body);
+        let posters = extract_video_posters(&entry);
+        assert_eq!(
+            posters,
+            vec![
+                (
+                    "https://cdn.example.com/a.mp4".into(),
+                    "https://cdn.example.com/p1.jpg".into()
+                ),
+                (
+                    "https://cdn.example.com/a.mp4".into(),
+                    "https://cdn.example.com/p2.jpg".into()
+                ),
+                (
+                    "https://cdn.example.com/b.mp4".into(),
+                    "https://cdn.example.com/p3.jpg".into()
+                ),
+            ]
+        );
+        let map: std::collections::HashMap<_, _> = posters.into_iter().collect();
+        assert_eq!(
+            map.get("https://cdn.example.com/a.mp4").map(String::as_str),
+            Some("https://cdn.example.com/p2.jpg")
+        );
+    }
+
+    #[test]
+    fn non_video_redirect_anchor_keeps_inner_image() {
+        let body = r#"<a href="https://example.com/redirect?u=https://weibo.com/tv/show/1034:1"><img src="https://cdn.example.com/real.jpg"></a>"#;
+        let entry = entry_with_body(body);
+        let urls = extract_media_urls(&entry, None);
+        assert_eq!(urls.len(), 1, "expected wrapped image, got: {:?}", urls);
+        assert_eq!(urls[0].0, "https://cdn.example.com/real.jpg");
     }
 
     #[test]

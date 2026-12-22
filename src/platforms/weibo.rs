@@ -249,14 +249,14 @@ pub async fn fetch_weibo_user(
     let author_name = screen_name.as_deref().unwrap_or("weibo");
 
     let cards_value = &data["cards"];
-    let cards = cards_value.as_array().cloned().unwrap_or_default();
+    let cards = cards_value.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut entries: Vec<Entry> = Vec::new();
     let mut metas: crate::entrymeta::MetaMap = std::collections::HashMap::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     const MAX_DETAIL_FETCHES_PER_FEED: usize = 20;
     let mut detail_budget = MAX_DETAIL_FETCHES_PER_FEED;
 
-    for card in &cards {
+    for card in cards {
         let card_type = card["card_type"].as_i64().unwrap_or(0);
         if card_type != 9 {
             continue;
@@ -288,35 +288,42 @@ pub async fn fetch_weibo_user(
         }
         let skip_detail = should_skip_detail(&opts.enrichment, opts.known_sent, &mblog_id);
 
-        let mut mblog = mblog.clone();
+        let mut owned_mblog: Option<Value> = None;
         let mut full_text: Option<String> = None;
         let mut rt_full_text: Option<String> = None;
 
-        if !skip_detail && detail_budget > 0 && status_needs_detail(&mblog) {
+        if !skip_detail && detail_budget > 0 && status_needs_detail(mblog) {
             detail_budget -= 1;
             if let Some(detail) = fetch_status_show(state, &cookies, &mblog_id).await {
-                if mblog["isLongText"].as_bool() == Some(true) {
+                let m = owned_mblog.get_or_insert_with(|| mblog.clone());
+                if m["isLongText"].as_bool() == Some(true) {
                     full_text = detail["text"]
                         .as_str()
                         .filter(|t| !t.is_empty())
                         .map(|t| t.to_string());
                 }
-                patch_pics(&mut mblog, &detail);
+                patch_pics(m, &detail);
             }
         }
-        if !skip_detail && detail_budget > 0 && status_needs_detail(&mblog["retweeted_status"]) {
+        let current_rt = owned_mblog
+            .as_ref()
+            .map(|m| &m["retweeted_status"])
+            .unwrap_or(&mblog["retweeted_status"]);
+        if !skip_detail && detail_budget > 0 && status_needs_detail(current_rt) {
             detail_budget -= 1;
-            let rt_mid = status_id_str(&mblog["retweeted_status"]).unwrap_or_default();
+            let rt_mid = status_id_str(current_rt).unwrap_or_default();
             if let Some(detail) = fetch_status_show(state, &cookies, &rt_mid).await {
-                if mblog["retweeted_status"]["isLongText"].as_bool() == Some(true) {
+                let m = owned_mblog.get_or_insert_with(|| mblog.clone());
+                if m["retweeted_status"]["isLongText"].as_bool() == Some(true) {
                     rt_full_text = detail["text"]
                         .as_str()
                         .filter(|t| !t.is_empty())
                         .map(|t| t.to_string());
                 }
-                patch_pics(&mut mblog["retweeted_status"], &detail);
+                patch_pics(&mut m["retweeted_status"], &detail);
             }
         }
+        let mblog = owned_mblog.as_ref().unwrap_or(mblog);
         let vote_obj = if !skip_detail && detail_budget > 0 && mblog["is_vote"].as_i64() == Some(1)
         {
             detail_budget -= 1;
@@ -326,7 +333,7 @@ pub async fn fetch_weibo_user(
         };
 
         match mblog_to_entry(
-            &mblog,
+            mblog,
             uid,
             author_name,
             full_text.as_deref(),
@@ -1467,8 +1474,27 @@ fn video_owner_mid(video_block: &str) -> Option<String> {
 }
 
 fn is_video_link(href: &str) -> bool {
-    let lower = href.to_lowercase();
-    lower.contains("video.weibo.com") || lower.contains("weibo.com/tv/")
+    let raw = href.trim();
+    let parsed = match url::Url::parse(raw) {
+        Ok(u) => u,
+        Err(_) if raw.starts_with("//") => match url::Url::parse(&format!("https:{raw}")) {
+            Ok(u) => u,
+            Err(_) => return false,
+        },
+        Err(_) => return false,
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "video.weibo.com" {
+        return true;
+    }
+    matches!(host.as_str(), "weibo.com" | "www.weibo.com")
+        && (parsed.path() == "/tv" || parsed.path().starts_with("/tv/"))
 }
 
 pub(crate) fn strip_video_card_text(text: &str) -> Option<String> {
@@ -1837,6 +1863,33 @@ async fn weibo_hd_from_desktop_api(state: &AppState, mid: &str, cookies: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_link_matches_exact_host_and_path_only() {
+        for href in [
+            "https://video.weibo.com/show?fid=1034:1",
+            "//video.weibo.com/show?fid=1034:1",
+            "https://VIDEO.WEIBO.COM./show?fid=1034:1",
+            "https://weibo.com/tv/show/1034:1",
+            "https://www.weibo.com/tv/v/abc",
+            "https://weibo.com/tv",
+        ] {
+            assert!(is_video_link(href), "should match: {href}");
+        }
+        for href in [
+            "https://example.com/x.jpg?ref=https://weibo.com/tv/show/1034:1",
+            "https://evil.example/video.weibo.com/show",
+            "https://video.weibo.com.evil.example/show",
+            "https://weibo.com/tv/../status/abc",
+            "https://weibo.com/status/abc?next=https://weibo.com/tv/show/1",
+            "https://notvideo.weibo.com/show",
+            "https://weibo.com@evil/tv/show",
+            "javascript:https://video.weibo.com/show",
+            "/tv/show/1034:1",
+        ] {
+            assert!(!is_video_link(href), "should not match: {href}");
+        }
+    }
 
     #[test]
     fn enrichment_controls_detail_scope() {
