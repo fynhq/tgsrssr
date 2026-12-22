@@ -11,8 +11,8 @@ pub(crate) fn channel_list(page: usize) -> String {
     format!("{}|{page}", op_prefix(CallbackOp::ChannelList))
 }
 
-pub(crate) fn language(code: &str) -> String {
-    format!("{}|{code}", op_prefix(CallbackOp::Language))
+pub(crate) fn language(code: &str, chlist_page: usize) -> String {
+    format!("{}|{code}|{chlist_page}", op_prefix(CallbackOp::Language))
 }
 
 pub(crate) fn unsub(sub_id: i64, page: usize, ch_page: usize, chlist_page: usize) -> String {
@@ -195,7 +195,7 @@ mod tests {
         let cases = [
             (CallbackOp::Channel, channel("-1001", 2, 3)),
             (CallbackOp::ChannelList, channel_list(4)),
-            (CallbackOp::Language, language("zh")),
+            (CallbackOp::Language, language("zh", 4)),
             (CallbackOp::Unsub, unsub(7, 1, 2, 3)),
             (CallbackOp::UnsubPage, unsub_page("-1001", 1, 2, 3)),
             (CallbackOp::UnsubAllAsk, unsub_all_ask("-1001", 1, 2, 3)),
@@ -233,7 +233,10 @@ mod tests {
                     assert_eq!((a.ch_page, a.chlist_page), (2, 3), "{raw}");
                 }
                 CallbackOp::ChannelList => assert_eq!(a.page, 4, "{raw}"),
-                CallbackOp::Language => assert_eq!(a.value, Some("zh"), "{raw}"),
+                CallbackOp::Language => {
+                    assert_eq!(a.value, Some("zh"), "{raw}");
+                    assert_eq!(a.chlist_page, 4, "{raw}");
+                }
                 CallbackOp::Unsub => {
                     assert_eq!(a.id, Some("7"), "{raw}");
                     assert_eq!((a.page, a.ch_page, a.chlist_page), (1, 2, 3), "{raw}");
@@ -277,6 +280,7 @@ mod tests {
         let max = usize::from(u16::MAX);
         for raw in [
             channel(chat_id, max, max),
+            language("zh", max),
             unsub_page(chat_id, max, max, max),
             unsub_all_ask(chat_id, max, max, max),
             unsub_all(chat_id, max, max, max),
@@ -296,6 +300,19 @@ mod tests {
                 || parsed.args.ch_page == max
                 || parsed.args.chlist_page == max;
             assert!(preserved, "page args were truncated: {raw}");
+        }
+    }
+
+    #[test]
+    fn language_payloads_round_trip_and_accept_legacy_shapes() {
+        let picker = language("", 5);
+        let parsed = CallbackData::parse(&picker).expect(&picker);
+        assert_eq!(parsed.args.value, None);
+        assert_eq!(parsed.args.chlist_page, 5);
+        for (raw, expected) in [("c|lang", None), ("c|lang|zh", Some("zh"))] {
+            let parsed = CallbackData::parse(raw).expect(raw);
+            assert_eq!(parsed.args.value, expected);
+            assert_eq!(parsed.args.chlist_page, 0);
         }
     }
 

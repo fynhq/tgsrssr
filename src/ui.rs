@@ -322,7 +322,7 @@ pub(crate) async fn render_channel_list(
     }
     buttons.push(vec![InlineKeyboardButton::callback(
         i18n::t(lang, "lang_btn"),
-        wire::op_prefix(wire::CallbackOp::Language),
+        wire::language("", page),
     )]);
     buttons.push(close_row(lang));
 
@@ -335,6 +335,7 @@ pub(crate) async fn render_language_picker(
     bot: &Client,
     target: PageTarget<'_>,
     lang: Lang,
+    chlist_page: usize,
 ) -> ResponseResult<()> {
     let mut buttons: Vec<Vec<InlineKeyboardButton>> = Lang::ALL
         .chunks(2)
@@ -344,13 +345,17 @@ pub(crate) async fn render_language_picker(
                     let mark = if *option == lang { "✓ " } else { "" };
                     InlineKeyboardButton::callback(
                         format!("{mark}{}", option.label()),
-                        wire::language(option.db_value()),
+                        wire::language(option.db_value(), chlist_page),
                     )
                 })
                 .collect()
         })
         .collect();
-    buttons.push(back_close_row(lang, "back", wire::channel_list(0)));
+    buttons.push(back_close_row(
+        lang,
+        "back",
+        wire::channel_list(chlist_page),
+    ));
     deliver(
         bot,
         &target,

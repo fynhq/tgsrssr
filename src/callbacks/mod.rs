@@ -192,7 +192,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
         }
         data::CallbackOp::Language => {
             let Some(code) = cb.args.value else {
-                render_language_picker(&bot, PageTarget::Edit(&q), lang).await?;
+                render_language_picker(&bot, PageTarget::Edit(&q), lang, cb.args.chlist_page).await?;
                 return Ok(());
             };
             let Some(next) = Lang::from_code(code) else {
@@ -210,7 +210,7 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
             }
             let toast = i18n::t(next, "lang_switched");
             answer_cb(&bot, q.id).text(toast).await.ok();
-            render_channel_list(&bot, PageTarget::Edit(&q), &state, user_id, 0, next).await?;
+            render_channel_list(&bot, PageTarget::Edit(&q), &state, user_id, cb.args.chlist_page, next).await?;
         }
         data::CallbackOp::Unsub => {
             if let Some(sub_id) = cb.args.sub_id() {

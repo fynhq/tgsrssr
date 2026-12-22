@@ -227,7 +227,12 @@ fn parse_args<'a>(op: CallbackOp, args: &[&'a str]) -> CallbackArgs<'a> {
             page: page(0),
             ..CallbackArgs::default()
         },
-        CallbackOp::Language | CallbackOp::Cookies => CallbackArgs {
+        CallbackOp::Language => CallbackArgs {
+            value: at(0).filter(|s| !s.is_empty()),
+            chlist_page: page(1),
+            ..CallbackArgs::default()
+        },
+        CallbackOp::Cookies => CallbackArgs {
             value: at(0),
             ..CallbackArgs::default()
         },

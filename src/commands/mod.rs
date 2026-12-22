@@ -149,7 +149,7 @@ pub async fn handle_command(
         Command::Find => handle_find(&bot, &msg, &state, &args, lang).await?,
         Command::Cookies => handle_cookies(&bot, &msg, &state, lang).await?,
         Command::Loget => handle_loget(&bot, &msg, &state, &args, lang).await?,
-        Command::About => handle_start(&bot, &msg, &state, user_id).await?,
+        Command::About => send_about(&bot, msg.chat.id, lang).await?,
     }
     Ok(())
 }
@@ -168,6 +168,14 @@ pub const REPO_URL: &str = "https://github.com/fynhq/tgsrssr";
 fn about_text(lang: Lang) -> String {
     let version_link = format!(r#"<a href="{REPO_URL}">v{VERSION}</a>"#);
     i18n::t(lang, "start_text").replace("{}", &version_link)
+}
+
+async fn send_about(bot: &Client, chat_id: i64, lang: Lang) -> ResponseResult<()> {
+    bot.send_message(chat_id, about_text(lang))
+        .parse_mode(ParseMode::Html)
+        .link_preview_options(no_preview())
+        .await?;
+    Ok(())
 }
 
 async fn handle_start(
@@ -193,11 +201,7 @@ async fn handle_start(
             detected
         }
     };
-    bot.send_message(msg.chat.id, about_text(lang))
-        .parse_mode(ParseMode::Html)
-        .link_preview_options(no_preview())
-        .await?;
-    Ok(())
+    send_about(bot, msg.chat.id, lang).await
 }
 
 async fn handle_set(
