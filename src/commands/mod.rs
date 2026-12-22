@@ -613,19 +613,28 @@ async fn handle_sub(
 async fn test_report(bot: &Client, chat: i64, progress_id: i32, text: String) {
     match bot.edit_message_text(chat, progress_id, text.clone()).await {
         Ok(_) => {}
-        Err(e) => {
-            tracing::info!(
-                chat_id = chat, message_id = progress_id, error = %e,
-                "/test: result edit failed, sending a new message"
-            );
-            if let Err(e) = bot
-                .send_message(chat, text)
-                .link_preview_options(no_preview())
-                .await
-            {
-                tracing::warn!(chat_id = chat, error = %e, "/test: result fallback send failed");
+        Err(e) => match crate::ui::edit_failure_action(&e) {
+            crate::ui::EditFailureAction::AlreadyApplied => {}
+            crate::ui::EditFailureAction::Stop => {
+                tracing::warn!(
+                    chat_id = chat, message_id = progress_id, error = %e,
+                    "/test: result edit outcome uncertain or transient; not falling back to a new message"
+                );
             }
-        }
+            crate::ui::EditFailureAction::SendNew => {
+                tracing::info!(
+                    chat_id = chat, message_id = progress_id, error = %e,
+                    "/test: result edit rejected, sending a new message"
+                );
+                if let Err(e) = bot
+                    .send_message(chat, text)
+                    .link_preview_options(no_preview())
+                    .await
+                {
+                    tracing::warn!(chat_id = chat, error = %e, "/test: result fallback send failed");
+                }
+            }
+        },
     }
 }
 

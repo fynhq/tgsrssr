@@ -2851,6 +2851,9 @@ mod tests {
             text_failure_outcome(&entry, anyhow::Error::new(vaegram::Error::Timeout)).unwrap();
         assert!(out.uncertain);
         assert_eq!(out.entry_link.as_deref(), Some("https://example.com/post"));
+        let unexpected =
+            anyhow::Error::new(vaegram::Error::Unexpected("Telegram sent no message back"));
+        assert!(text_failure_outcome(&entry, unexpected).unwrap().uncertain);
         let refused = anyhow::Error::new(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "refused",

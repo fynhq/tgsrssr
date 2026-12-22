@@ -384,6 +384,10 @@ mod tests {
         assert!(
             RichSendError::send(anyhow::Error::new(vaegram::Error::Timeout)).is_ambiguous_failure()
         );
+        let unexpected =
+            || anyhow::Error::new(vaegram::Error::Unexpected("Telegram sent no message back"));
+        assert!(!RichSendError::prepare(unexpected()).is_ambiguous_failure());
+        assert!(RichSendError::send(unexpected()).is_ambiguous_failure());
     }
 
     #[test]

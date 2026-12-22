@@ -161,29 +161,40 @@ pub(crate) async fn edit_or_send(
     }
     match req.await {
         Ok(_) => {}
-        Err(e) => {
-            if e.is_message_not_modified() {
-                return Ok(());
+        Err(e) => match edit_failure_action(&e) {
+            EditFailureAction::AlreadyApplied => return Ok(()),
+            EditFailureAction::Stop => return Err(e),
+            EditFailureAction::SendNew => {
+                let mut s = bot
+                    .send_message(chat, text)
+                    .parse_mode(ParseMode::Html)
+                    .link_preview_options(no_preview());
+                if let Some(k) = kb {
+                    s = s.reply_markup(k);
+                }
+                s.await?;
             }
-            if !edit_error_falls_back_to_send(&e) {
-                return Err(e);
-            }
-            let mut s = bot
-                .send_message(chat, text)
-                .parse_mode(ParseMode::Html)
-                .link_preview_options(no_preview());
-            if let Some(k) = kb {
-                s = s.reply_markup(k);
-            }
-            s.await?;
-        }
+        },
     }
     Ok(())
 }
 
-// Only deterministic edit rejections fall back to a new message; transient failures must not duplicate panels.
-fn edit_error_falls_back_to_send(e: &vaegram::Error) -> bool {
-    crate::sendpolicy::classify_vaegram_error(e) == crate::sendpolicy::SendFailureClass::Fatal
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditFailureAction {
+    AlreadyApplied,
+    SendNew,
+    Stop,
+}
+
+pub(crate) fn edit_failure_action(e: &vaegram::Error) -> EditFailureAction {
+    if e.is_message_not_modified() {
+        return EditFailureAction::AlreadyApplied;
+    }
+    if crate::sendpolicy::classify_vaegram_error(e) == crate::sendpolicy::SendFailureClass::Fatal {
+        EditFailureAction::SendNew
+    } else {
+        EditFailureAction::Stop
+    }
 }
 
 pub(crate) async fn render_cookies_panel(
@@ -795,18 +806,29 @@ mod tests {
 
     #[test]
     fn edit_fallback_only_for_deterministic_rejections() {
-        assert!(!edit_error_falls_back_to_send(&vaegram::Error::Timeout));
+        let not_modified =
+            vaegram::Error::Rpc(vaegram::RpcError::new(400, "MESSAGE_NOT_MODIFIED", None));
+        assert_eq!(
+            edit_failure_action(&not_modified),
+            EditFailureAction::AlreadyApplied
+        );
+        assert_eq!(
+            edit_failure_action(&vaegram::Error::Timeout),
+            EditFailureAction::Stop
+        );
         let refused = vaegram::Error::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "refused",
         ));
-        assert!(!edit_error_falls_back_to_send(&refused));
+        assert_eq!(edit_failure_action(&refused), EditFailureAction::Stop);
         let flood = vaegram::Error::Rpc(vaegram::RpcError::new(420, "FLOOD_WAIT", Some(3)));
-        assert!(!edit_error_falls_back_to_send(&flood));
+        assert_eq!(edit_failure_action(&flood), EditFailureAction::Stop);
         let entity =
             vaegram::Error::Rpc(vaegram::RpcError::new(400, "ENTITY_BOUNDS_INVALID", None));
-        assert!(!edit_error_falls_back_to_send(&entity));
+        assert_eq!(edit_failure_action(&entity), EditFailureAction::Stop);
+        let unexpected = vaegram::Error::Unexpected("Telegram sent no message back");
+        assert_eq!(edit_failure_action(&unexpected), EditFailureAction::Stop);
         let missing = vaegram::Error::Rpc(vaegram::RpcError::new(400, "MESSAGE_ID_INVALID", None));
-        assert!(edit_error_falls_back_to_send(&missing));
+        assert_eq!(edit_failure_action(&missing), EditFailureAction::SendNew);
     }
 }

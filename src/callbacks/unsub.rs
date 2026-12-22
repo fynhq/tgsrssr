@@ -325,9 +325,6 @@ pub(super) async fn handle_unsub_all_callback(
             .await
             {
                 warn!(chat_id = chat_id, error = %render_err, "unsuball: failed to restore confirmation page");
-                bot.send_message(target_chat, i18n::t(lang, "op_failed_retry"))
-                    .await
-                    .ok();
             }
             return Ok(());
         }
@@ -360,23 +357,36 @@ pub(super) async fn handle_unsub_all_callback(
         i18n::t(lang, "unsuball_view"),
         wire::channel(chat_id, ch_page, chlist_page),
     )]]);
-    if let Err(e) = bot
+    match bot
         .edit_message_text(panel_chat.id, panel_mid, i18n::t(lang, "closed"))
         .reply_markup(kb.clone())
         .await
     {
-        if let Err(send_err) = bot
-            .send_message(panel_chat.id, i18n::t(lang, "closed"))
-            .reply_markup(kb)
-            .await
-        {
-            warn!(
-                chat_id = chat_id,
-                edit_error = %e,
-                send_error = %send_err,
-                "failed to retire the unsubscribe-all panel (both edit and fallback send failed)"
-            );
-        }
+        Ok(_) => {}
+        Err(e) => match crate::ui::edit_failure_action(&e) {
+            crate::ui::EditFailureAction::AlreadyApplied => {}
+            crate::ui::EditFailureAction::Stop => {
+                warn!(
+                    chat_id = chat_id,
+                    error = %e,
+                    "unsuball: panel edit outcome uncertain or transient; not falling back to a new message"
+                );
+            }
+            crate::ui::EditFailureAction::SendNew => {
+                if let Err(send_err) = bot
+                    .send_message(panel_chat.id, i18n::t(lang, "closed"))
+                    .reply_markup(kb)
+                    .await
+                {
+                    warn!(
+                        chat_id = chat_id,
+                        edit_error = %e,
+                        send_error = %send_err,
+                        "failed to retire the unsubscribe-all panel (both edit and fallback send failed)"
+                    );
+                }
+            }
+        },
     }
 
     Ok(())

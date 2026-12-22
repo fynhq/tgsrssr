@@ -92,7 +92,8 @@ fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
         | Error::Transport(_)
         | Error::Deserialize(_)
         | Error::Security(_)
-        | Error::BadMessage(_) => Ambiguous,
+        | Error::BadMessage(_)
+        | Error::Unexpected(_) => Ambiguous,
         Error::InvalidArgument(_) => Fatal,
         Error::InvalidSession(_) => Auth,
         Error::Other(inner) => match inner.downcast_ref::<std::io::Error>() {
@@ -363,6 +364,10 @@ mod tests {
             (anyhow::Error::new(Error::Timeout), Ambiguous),
             (anyhow::Error::new(Error::Disconnected), Ambiguous),
             (anyhow::Error::new(Error::Transport(404)), Ambiguous),
+            (
+                anyhow::Error::new(Error::Unexpected("Telegram sent no message back")),
+                Ambiguous,
+            ),
             (io_err(std::io::ErrorKind::ConnectionRefused), Retryable),
             (io_err(std::io::ErrorKind::ConnectionReset), Ambiguous),
             (io_err(std::io::ErrorKind::TimedOut), Ambiguous),
@@ -584,6 +589,7 @@ mod tests {
             io_err(std::io::ErrorKind::ConnectionReset),
             io_err(std::io::ErrorKind::UnexpectedEof),
             rpc(502, "BAD_GATEWAY", None),
+            anyhow::Error::new(Error::Unexpected("Telegram sent no message back")),
         ] {
             assert!(is_ambiguous_send_error(&err), "{err:#}");
         }

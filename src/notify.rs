@@ -46,6 +46,10 @@ async fn send_message_with_pace_flood(
     }
 }
 
+fn plain_fallback_allowed(err: &anyhow::Error) -> bool {
+    crate::sendpolicy::classify_send_error(err) == crate::sendpolicy::SendFailureClass::HtmlParse
+}
+
 pub(crate) async fn notify_user_html(bot: &Client, user_id: i64, html_msg: &str) -> bool {
     let html_msg = push::normalize_blockquote_fold(html_msg);
     const NOTIFY_MAX_VISIBLE: usize = push::CHUNK_LIMIT;
@@ -86,10 +90,26 @@ pub(crate) async fn notify_user_html(bot: &Client, user_id: i64, html_msg: &str)
         );
         return false;
     }
+    if !plain_fallback_allowed(&first_err) {
+        error!(
+            user = user_id,
+            error = %format!("{:#}", first_err),
+            "notification failed with a non-HTML error; skipping plain-text fallback"
+        );
+        return false;
+    }
     let plain = crate::htmltext::strip_html_keep_links(&html_msg, NOTIFY_MAX_VISIBLE);
     let fallback_err = send_message_with_pace_flood(bot, user_id, &plain, false, &no_preview).await;
     match fallback_err {
         None => true,
+        Some(err) if crate::sendpolicy::is_ambiguous_send_error(&err) => {
+            warn!(
+                user = user_id,
+                error = %format!("{:#}", err),
+                "notification fallback outcome uncertain; not retrying"
+            );
+            true
+        }
         Some(err) => {
             error!(
                 user = user_id,
@@ -271,6 +291,41 @@ mod tests {
         let mut zh = String::new();
         push_line(&mut zh, Lang::Zh, "label_message", "https://t.me/example");
         assert_eq!(zh, "\n\u{6d88}\u{606f}\u{ff1a}https://t.me/example");
+    }
+
+    #[test]
+    fn plain_fallback_only_for_html_parse_errors() {
+        let entity = anyhow::Error::new(vaegram::Error::Rpc(vaegram::RpcError::new(
+            400,
+            "ENTITY_BOUNDS_INVALID",
+            None,
+        )));
+        assert!(plain_fallback_allowed(&entity));
+        for err in [
+            anyhow::Error::new(vaegram::Error::Timeout),
+            anyhow::Error::new(vaegram::Error::Unexpected("Telegram sent no message back")),
+            anyhow::Error::new(vaegram::Error::Rpc(vaegram::RpcError::new(
+                420,
+                "FLOOD_WAIT",
+                Some(5),
+            ))),
+            anyhow::Error::new(vaegram::Error::Rpc(vaegram::RpcError::new(
+                401,
+                "AUTH_KEY_UNREGISTERED",
+                None,
+            ))),
+            anyhow::Error::new(vaegram::Error::Rpc(vaegram::RpcError::new(
+                400,
+                "PEER_ID_INVALID",
+                None,
+            ))),
+            anyhow::Error::new(vaegram::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            ))),
+        ] {
+            assert!(!plain_fallback_allowed(&err), "{err:#}");
+        }
     }
 
     #[test]
