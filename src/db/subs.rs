@@ -577,14 +577,12 @@ pub async fn update_fetch_headers(
     etag: Option<&str>,
     last_modified: Option<&str>,
 ) -> anyhow::Result<()> {
-    if etag.is_none() && last_modified.is_none() {
-        return Ok(());
-    }
     sqlx::query(
         "UPDATE subscriptions
-            SET http_etag = COALESCE(?, http_etag),
-                http_last_modified = COALESCE(?, http_last_modified)
-          WHERE id = ?",
+            SET http_etag = ?1,
+                http_last_modified = ?2
+          WHERE id = ?3
+            AND (http_etag IS NOT ?1 OR http_last_modified IS NOT ?2)",
     )
     .bind(etag)
     .bind(last_modified)

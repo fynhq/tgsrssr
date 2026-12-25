@@ -1831,4 +1831,54 @@ mod tests {
         pool.close().await;
         remove_db_files(&path);
     }
+
+    #[tokio::test]
+    async fn update_fetch_headers_replaces_and_clears_validators() {
+        let pool = test_pool().await;
+        insert_chat(&pool, "headers", "1", 1).await;
+        insert_sub(&pool, "headers", "https://example.com/headers", None).await;
+        let sub_id: i64 = sqlx::query_scalar("SELECT id FROM subscriptions WHERE feed_url = ?")
+            .bind("https://example.com/headers")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let fetch_headers = || async {
+            sqlx::query_as::<_, (Option<String>, Option<String>)>(
+                "SELECT http_etag, http_last_modified FROM subscriptions WHERE id = ?",
+            )
+            .bind(sub_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+
+        update_fetch_headers(
+            &pool,
+            sub_id,
+            Some("\"v1\""),
+            Some("Mon, 01 Jan 2024 00:00:00 GMT"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fetch_headers().await,
+            (
+                Some("\"v1\"".to_string()),
+                Some("Mon, 01 Jan 2024 00:00:00 GMT".to_string())
+            )
+        );
+
+        update_fetch_headers(&pool, sub_id, None, Some("Tue, 02 Jan 2024 00:00:00 GMT"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fetch_headers().await,
+            (None, Some("Tue, 02 Jan 2024 00:00:00 GMT".to_string()))
+        );
+
+        update_fetch_headers(&pool, sub_id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(fetch_headers().await, (None, None));
+    }
 }
