@@ -385,6 +385,7 @@ mod tests {
         "notif_media_expired",
         "notif_media_unreadable",
         "notif_timeout_72h",
+        "notif_timeout_7d",
         "unsub_back",
     ];
 

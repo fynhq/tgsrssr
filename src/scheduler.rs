@@ -1977,17 +1977,40 @@ async fn drop_outbox_row(state: &AppState, row_id: i64) {
     }
 }
 
-fn outbox_abandon_due(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboxAbandonTimeout {
+    Unattempted7d,
+    Attempted72h,
+}
+
+impl OutboxAbandonTimeout {
+    fn notification_key(self) -> &'static str {
+        match self {
+            Self::Unattempted7d => "notif_timeout_7d",
+            Self::Attempted72h => "notif_timeout_72h",
+        }
+    }
+
+    fn log_reason(self) -> &'static str {
+        match self {
+            Self::Unattempted7d => "7d without delivery attempt",
+            Self::Attempted72h => "72h of retries",
+        }
+    }
+}
+
+fn outbox_abandon_timeout(
     created_at: i64,
     first_attempt_at: Option<i64>,
     attempts: i64,
     now: i64,
-) -> bool {
+) -> Option<OutboxAbandonTimeout> {
     if attempts <= 0 {
-        return now - created_at >= OUTBOX_UNATTEMPTED_MAX_SECS;
+        return (now - created_at >= OUTBOX_UNATTEMPTED_MAX_SECS)
+            .then_some(OutboxAbandonTimeout::Unattempted7d);
     }
     let anchor = first_attempt_at.unwrap_or(created_at);
-    now - anchor >= OUTBOX_ABANDON_SECS
+    (now - anchor >= OUTBOX_ABANDON_SECS).then_some(OutboxAbandonTimeout::Attempted72h)
 }
 
 async fn abandon_outbox_row(
@@ -2193,14 +2216,17 @@ async fn run_outbox_retry(
         }
 
         let row_now = Timestamp::now().as_second();
-        if outbox_abandon_due(row.created_at, row.first_attempt_at, row.attempts, row_now) {
+        if let Some(timeout) =
+            outbox_abandon_timeout(row.created_at, row.first_attempt_at, row.attempts, row_now)
+        {
             warn!(
                 entry_id = %row.entry_id,
                 feed = %row.feed_url,
                 attempts = row.attempts,
-                "outbox entry abandoned after 72h of retries"
+                reason = timeout.log_reason(),
+                "outbox entry abandoned after timeout"
             );
-            if abandon_outbox_row(bot, state, &row, "notif_timeout_72h").await {
+            if abandon_outbox_row(bot, state, &row, timeout.notification_key()).await {
                 abandoned += 1;
             } else {
                 skipped += 1;
@@ -2550,16 +2576,19 @@ async fn run_outbox_retry(
             }
         }
         let row_now = Timestamp::now().as_second();
-        if !outbox_abandon_due(row.created_at, row.first_attempt_at, row.attempts, row_now) {
+        let Some(timeout) =
+            outbox_abandon_timeout(row.created_at, row.first_attempt_at, row.attempts, row_now)
+        else {
             continue;
-        }
+        };
         warn!(
             entry_id = %row.entry_id,
             feed = %row.feed_url,
             attempts = row.attempts,
-            "outbox entry abandoned while undeliverable after retry window"
+            reason = timeout.log_reason(),
+            "outbox entry abandoned while undeliverable after timeout"
         );
-        if abandon_outbox_row(bot, state, &row, "notif_timeout_72h").await {
+        if abandon_outbox_row(bot, state, &row, timeout.notification_key()).await {
             abandoned += 1;
         } else {
             skipped += 1;
@@ -2638,28 +2667,46 @@ mod tests {
     }
 
     #[test]
-    fn outbox_abandon_requires_an_attempt_and_uses_first_attempt() {
+    fn outbox_abandon_timeout_distinguishes_unattempted_and_retried_windows() {
         let now = 1_000_000_000;
-        assert!(!outbox_abandon_due(now - 5 * 24 * 3600, None, 0, now));
-        assert!(outbox_abandon_due(
-            now - OUTBOX_UNATTEMPTED_MAX_SECS,
-            None,
-            0,
-            now
-        ));
-        assert!(outbox_abandon_due(
+        assert_eq!(
+            outbox_abandon_timeout(now - 5 * 24 * 3600, None, 0, now),
+            None
+        );
+        assert_eq!(
+            outbox_abandon_timeout(now - OUTBOX_UNATTEMPTED_MAX_SECS + 1, None, 0, now),
+            None
+        );
+        let unattempted =
+            outbox_abandon_timeout(now - OUTBOX_UNATTEMPTED_MAX_SECS, None, 0, now).unwrap();
+        assert_eq!(unattempted, OutboxAbandonTimeout::Unattempted7d);
+        assert_eq!(unattempted.notification_key(), "notif_timeout_7d");
+        assert_eq!(unattempted.log_reason(), "7d without delivery attempt");
+
+        let attempted = outbox_abandon_timeout(
             now - 10 * 24 * 3600,
-            Some(now - OUTBOX_ABANDON_SECS - 1),
+            Some(now - OUTBOX_ABANDON_SECS),
             5,
-            now
-        ));
-        assert!(!outbox_abandon_due(
-            now - 10 * 24 * 3600,
-            Some(now - 3600),
-            2,
-            now
-        ));
-        assert!(outbox_abandon_due(now - OUTBOX_ABANDON_SECS, None, 1, now));
+            now,
+        )
+        .unwrap();
+        assert_eq!(attempted, OutboxAbandonTimeout::Attempted72h);
+        assert_eq!(attempted.notification_key(), "notif_timeout_72h");
+        assert_eq!(attempted.log_reason(), "72h of retries");
+
+        assert_eq!(
+            outbox_abandon_timeout(
+                now - 10 * 24 * 3600,
+                Some(now - OUTBOX_ABANDON_SECS + 1),
+                2,
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            outbox_abandon_timeout(now - OUTBOX_ABANDON_SECS, None, 1, now),
+            Some(OutboxAbandonTimeout::Attempted72h)
+        );
     }
 
     #[test]
