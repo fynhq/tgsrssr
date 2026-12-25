@@ -21,7 +21,10 @@ pub(super) async fn render_settings_page(
     chlist_page: usize,
     lang: Lang,
 ) -> ResponseResult<()> {
-    let cfg = load_chat_config(&state.db, chat_id).await;
+    let Some(cfg) = load_chat_config_or_deliver(bot, &target, &state.db, chat_id, lang).await?
+    else {
+        return Ok(());
+    };
     let chat = db::get_chat(&state.db, chat_id).await.ok().flatten();
     let title = chat_display_title(chat.as_ref().and_then(|c| c.title.as_deref()), chat_id);
 
@@ -150,7 +153,10 @@ pub(super) async fn render_settings_interval(
     chlist_page: usize,
     lang: Lang,
 ) -> ResponseResult<()> {
-    let cfg = load_chat_config(&state.db, chat_id).await;
+    let Some(cfg) = load_chat_config_or_deliver(bot, &target, &state.db, chat_id, lang).await?
+    else {
+        return Ok(());
+    };
     let spec = OptionPageSpec {
         title: i18n::fill(
             i18n::t(lang, "interval_title"),
@@ -190,7 +196,10 @@ pub(super) async fn render_settings_mode(
     chlist_page: usize,
     lang: Lang,
 ) -> ResponseResult<()> {
-    let cfg = load_chat_config(&state.db, chat_id).await;
+    let Some(cfg) = load_chat_config_or_deliver(bot, &target, &state.db, chat_id, lang).await?
+    else {
+        return Ok(());
+    };
     let spec = OptionPageSpec {
         title: i18n::fill(
             i18n::t(lang, "mode_title"),
@@ -226,7 +235,10 @@ pub(super) async fn render_settings_source(
     chlist_page: usize,
     lang: Lang,
 ) -> ResponseResult<()> {
-    let cfg = load_chat_config(&state.db, chat_id).await;
+    let Some(cfg) = load_chat_config_or_deliver(bot, &target, &state.db, chat_id, lang).await?
+    else {
+        return Ok(());
+    };
     let spec = OptionPageSpec {
         title: i18n::fill(
             i18n::t(lang, "source_title"),
@@ -250,10 +262,19 @@ pub(super) async fn render_settings_source(
     render_option_page(bot, &target, &spec, lang).await
 }
 
-pub(super) async fn load_chat_config(db: &crate::db::Db, chat_id: &str) -> db::ChatConfigRow {
+async fn load_chat_config_or_deliver(
+    bot: &Client,
+    target: &PageTarget<'_>,
+    db: &crate::db::Db,
+    chat_id: &str,
+    lang: Lang,
+) -> ResponseResult<Option<db::ChatConfigRow>> {
     match load_chat_config_checked(db, chat_id).await {
-        Ok(c) => c,
-        Err(_) => default_chat_config(),
+        Ok(cfg) => Ok(Some(cfg)),
+        Err(e) => {
+            deliver_error_page(bot, target, lang, &format!("{:#}", e)).await?;
+            Ok(None)
+        }
     }
 }
 

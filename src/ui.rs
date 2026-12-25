@@ -220,12 +220,13 @@ pub(crate) async fn render_cookies_panel(
             i18n::t(lang, "ck_not_set")
         } else {
             let flag_key = crate::db::setting_key::cookie_expired_notified(p.id);
-            let expired = crate::db::get_setting(&state.db, &flag_key)
-                .await
-                .ok()
-                .flatten()
-                .map(|v| v == "1")
-                .unwrap_or(false);
+            let expired = match crate::db::get_setting(&state.db, &flag_key).await {
+                Ok(Some(v)) => v == "1",
+                Ok(None) => false,
+                Err(e) => {
+                    return deliver_error_page(bot, &target, lang, &format!("{:#}", e)).await;
+                }
+            };
             if expired {
                 i18n::t(lang, "ck_expired")
             } else {
