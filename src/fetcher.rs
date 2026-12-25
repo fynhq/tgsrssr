@@ -413,7 +413,7 @@ pub fn entry_id(entry: &Entry) -> String {
     if !entry.id.trim().is_empty() {
         return entry.id.clone();
     }
-    if let Some(l) = &entry.links.first() {
+    if let Some(l) = entry.links.iter().find(|l| !l.href.trim().is_empty()) {
         return l.href.clone();
     }
     let title = entry
@@ -1290,6 +1290,72 @@ mod tests {
             ..entry
         })
         .is_none());
+    }
+
+    #[test]
+    fn entry_id_skips_blank_links_and_falls_back_to_distinct_ids() {
+        use feed_rs::model::{Entry, Link, Text};
+        let base = || Entry {
+            id: String::new(),
+            title: None,
+            updated: None,
+            published: None,
+            authors: Vec::new(),
+            contributors: Vec::new(),
+            content: None,
+            links: Vec::new(),
+            summary: None,
+            categories: Vec::new(),
+            media: Vec::new(),
+            rights: None,
+            source: None,
+            language: None,
+            base: None,
+        };
+        let link = |href: &str| Link {
+            href: href.into(),
+            target: None,
+            rel: None,
+            media_type: None,
+            href_lang: None,
+            title: None,
+            length: None,
+        };
+        let summary = |content: &str| {
+            Some(Text {
+                content_type: "text/plain".parse().unwrap(),
+                src: None,
+                content: content.into(),
+            })
+        };
+
+        let with_blank_links = Entry {
+            links: vec![link("  "), link(""), link("https://example.com/post")],
+            ..base()
+        };
+        assert_eq!(entry_id(&with_blank_links), "https://example.com/post");
+
+        let first = Entry {
+            links: vec![link(" ")],
+            summary: summary("first body"),
+            ..base()
+        };
+        let second = Entry {
+            links: vec![link("")],
+            summary: summary("second body"),
+            ..base()
+        };
+        let first_id = entry_id(&first);
+        let second_id = entry_id(&second);
+        assert!(first_id.starts_with("t:"), "got {first_id}");
+        assert!(second_id.starts_with("t:"), "got {second_id}");
+        assert_ne!(first_id, second_id);
+
+        let explicit = Entry {
+            id: "explicit-id".into(),
+            ..base()
+        };
+        assert_eq!(entry_id(&explicit), "explicit-id");
     }
 
     #[test]
