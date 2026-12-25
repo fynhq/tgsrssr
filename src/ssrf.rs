@@ -363,9 +363,9 @@ mod tests {
         rt.block_on(async {
             assert_eq!(ssrf_check("file:///etc/passwd").await, SsrfOutcome::Private);
             assert_eq!(ssrf_check("ws://example.com").await, SsrfOutcome::Private);
-            assert_ne!(
+            assert_eq!(
                 ssrf_check("gopher://example.com").await,
-                SsrfOutcome::Allowed
+                SsrfOutcome::Private
             );
             assert_eq!(ssrf_check("not a url").await, SsrfOutcome::InvalidUrl);
         });
