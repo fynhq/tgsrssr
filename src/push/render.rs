@@ -4,8 +4,7 @@ use crate::db;
 use crate::fetcher::{self, TableMode};
 use crate::htmltext::{
     escape_attr, escape_html, format_chat_id_html, format_chat_title_html,
-    normalize_blockquote_fold, split_html, take_utf16_prefix, truncate_html_keep_links, utf16_len,
-    visible_len,
+    normalize_blockquote_fold, split_html, truncate_html_keep_links, truncate_text, visible_len,
 };
 use crate::i18n::Lang;
 use crate::media::{MediaItem, MediaKind};
@@ -268,13 +267,6 @@ pub(super) fn rich_media_html(album: &[&MediaItem], docs: &[&MediaItem]) -> Stri
     html
 }
 
-pub(super) fn truncate_display_text(s: &str, max_units: usize) -> String {
-    if utf16_len(s) <= max_units {
-        return s.to_string();
-    }
-    format!("{}…", take_utf16_prefix(s, max_units.saturating_sub(1)))
-}
-
 pub(super) fn source_line(
     entry: &Entry,
     feed_title: &str,
@@ -286,7 +278,7 @@ pub(super) fn source_line(
             if feed_title.is_empty() {
                 return String::new();
             }
-            let title = truncate_display_text(feed_title, SOURCE_DISPLAY_MAX);
+            let title = truncate_text(feed_title, SOURCE_DISPLAY_MAX);
             match fetcher::entry_link(entry) {
                 Some(url) => format!(
                     "<i>via <a href=\"{}\">{}</a></i>",
@@ -299,7 +291,7 @@ pub(super) fn source_line(
         SourceDisplay::Author => match author {
             Some(a) if !a.is_empty() => format!(
                 "<i>author: {}</i>",
-                escape_html(&truncate_display_text(a, SOURCE_DISPLAY_MAX))
+                escape_html(&truncate_text(a, SOURCE_DISPLAY_MAX))
             ),
             _ => String::new(),
         },
