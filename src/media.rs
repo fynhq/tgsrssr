@@ -10,13 +10,14 @@ use tracing::{debug, warn};
 use crate::fetcher;
 use crate::fetcher::{RE_IMG as RE_IMG_TAG, RE_VIDEO_BLOCK};
 use crate::state::AppState;
-static RE_SOURCE_SRC: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r#"<source\b[^>]*?src\s*=\s*["']([^"']+)["']"#).unwrap());
+static RE_SOURCE_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)<source\b[^>]*?src\s*=\s*["']([^"']+)["']"#).unwrap()
+});
 static RE_VIDEO_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?is)<video\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']"#).unwrap()
 });
 static RE_VIDEO_POSTER: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r#"<video\b[^>]*?\bposter\s*=\s*["']([^"']+)["']"#).unwrap()
+    regex::Regex::new(r#"(?is)<video\b[^>]*?\bposter\s*=\s*["']([^"']+)["']"#).unwrap()
 });
 static RE_ANCHOR_BLOCK: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?is)<a\b[^>]*?href\s*=\s*["']([^"']*)["'][^>]*>.*?</a>"#).unwrap()
@@ -25,10 +26,10 @@ static RE_URL_ICON_SPAN: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?is)<span\s[^>]*class\s*=\s*["']?url-icon["']?[^>]*>.*?</span>"#).unwrap()
 });
 static RE_IMG_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r#"<img\b[^>]*?(?:src|data-src)\s*=\s*["']([^"']+)["']"#).unwrap()
+    regex::Regex::new(r#"(?is)<img\b[^>]*?(?:src|data-src)\s*=\s*["']([^"']+)["']"#).unwrap()
 });
 static RE_IMG_DATA_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r#"<img\b[^>]*?\bdata-src\s*=\s*["']([^"']+)["']"#).unwrap()
+    regex::Regex::new(r#"(?is)<img\b[^>]*?\bdata-src\s*=\s*["']([^"']+)["']"#).unwrap()
 });
 static RE_SVG_DIM: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?i)\s(width|height)\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)\s*(?:px)?\s*["']"#)
@@ -1883,6 +1884,35 @@ mod tests {
         let entry = entry_with_body(body);
         let urls = extract_media_urls(&entry, None);
         assert_eq!(urls.len(), 2);
+    }
+
+    #[test]
+    fn uppercase_media_tags_and_attributes_are_extracted() {
+        let body = concat!(
+            r#"<VIDEO POSTER="https://cdn.example.com/p.jpg"><SOURCE SRC="https://cdn.example.com/v.mp4"></VIDEO>"#,
+            r#"<IMG DATA-SRC="https://cdn.example.com/d.jpg">"#,
+            r#"<IMG SRC="https://cdn.example.com/s.jpg">"#,
+        );
+        let entry = entry_with_body(body);
+        let urls: Vec<String> = extract_media_urls(&entry, None)
+            .into_iter()
+            .map(|candidate| candidate.0)
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example.com/v.mp4",
+                "https://cdn.example.com/d.jpg",
+                "https://cdn.example.com/s.jpg",
+            ]
+        );
+        assert_eq!(
+            extract_video_posters(&entry),
+            vec![(
+                "https://cdn.example.com/v.mp4".to_string(),
+                "https://cdn.example.com/p.jpg".to_string(),
+            )]
+        );
     }
 
     #[test]
