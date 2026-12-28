@@ -239,17 +239,26 @@ async fn main() -> anyhow::Result<()> {
         signal = wait_for_shutdown_signal() => {
             info!(signal, "shutdown signal received, stopping dispatcher");
             client.stop();
-            if let Err(e) = (&mut run).await {
-                debug!(error = %e, "dispatcher ended after stop");
+            match tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, &mut run).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => debug!(error = %e, "dispatcher ended after stop"),
+                Err(_) => warn!("dispatcher stop timed out; continuing shutdown"),
             }
         }
     }
 
     info!("shutting down scheduler");
-    if let Err(e) = sched.shutdown().await {
-        tracing::warn!(error = %e, "scheduler shutdown returned an error");
+    match tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, sched.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "scheduler shutdown returned an error"),
+        Err(_) => tracing::warn!("scheduler shutdown timed out; continuing"),
     }
-    client.close().await;
+    if tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, client.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("telegram client close timed out");
+    }
 
     if let Some(e) = run_failure {
         anyhow::bail!("telegram dispatcher stopped: {}", e);
@@ -519,6 +528,9 @@ async fn handle_my_chat_member_update(
 }
 
 const STARTUP_RETRY_MAX_SECS: u64 = 30;
+// Bound each shutdown step so a stuck dispatcher/scheduler cannot push the process past the
+// supervisor stop timeout (which would skip the remaining cleanup).
+const SHUTDOWN_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Debug)]
 struct SessionRejected(String);

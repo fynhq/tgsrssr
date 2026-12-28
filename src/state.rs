@@ -365,10 +365,7 @@ impl AppState {
         allow_trusted: bool,
     ) -> (&reqwest::Client, bool) {
         if allow_trusted && self.is_trusted_private_url(url) {
-            let host = url::Url::parse(url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-                .unwrap_or_default();
+            let host = crate::ssrf::host_lower(url).unwrap_or_default();
             if crate::config::host_matches_exact(&host, &self.config.rss_insecure_hosts) {
                 return (&self.media_trusted_insecure, false);
             }
@@ -378,10 +375,7 @@ impl AppState {
     }
 
     pub async fn host_download_semaphore(&self, url: &str) -> Arc<Semaphore> {
-        let host = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-            .unwrap_or_else(|| "default".to_string());
+        let host = crate::ssrf::host_lower(url).unwrap_or_else(|| "default".to_string());
         let mut m = self.host_download_semaphores.lock().await;
         cap_host_buckets(&mut m, &host);
         m.entry(host)
@@ -429,10 +423,7 @@ impl AppState {
     }
 
     fn route_kind(&self, url: &str) -> (RouteKind, bool) {
-        let host = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-            .unwrap_or_default();
+        let host = crate::ssrf::host_lower(url).unwrap_or_default();
 
         let insecure = crate::config::host_matches_exact(&host, &self.config.rss_insecure_hosts);
         let no_proxy_hit = self.config.rss_proxy.is_some()
@@ -461,7 +452,7 @@ impl AppState {
 }
 
 fn proxy_target_denied(url: &str) -> Option<String> {
-    let host = url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+    let host = crate::ssrf::host_lower(url)?;
     crate::ssrf::proxy_host_denied(&host).then_some(host)
 }
 

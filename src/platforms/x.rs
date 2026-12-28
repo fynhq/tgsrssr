@@ -985,16 +985,14 @@ fn extract_mention_names(result: &Value) -> Vec<String> {
     names
 }
 
-fn linkify_mentions(html: &str, names: &[String]) -> String {
-    if names.is_empty() {
-        return html.to_string();
-    }
-    let mut out = String::with_capacity(html.len() + names.len() * 60);
+// Apply `transform` only to text outside existing <a ...>...</a> anchors.
+fn linkify_outside_anchors(html: &str, mut transform: impl FnMut(&str) -> String) -> String {
+    let mut out = String::with_capacity(html.len() + 128);
     let mut rest = html;
     loop {
         match rest.find("<a ") {
             Some(ap) => {
-                out.push_str(&linkify_text_segment(&rest[..ap], names));
+                out.push_str(&transform(&rest[..ap]));
                 match rest[ap..].find("</a>") {
                     Some(cp) => {
                         let anchor_end = ap + cp + 4;
@@ -1002,18 +1000,25 @@ fn linkify_mentions(html: &str, names: &[String]) -> String {
                         rest = &rest[anchor_end..];
                     }
                     None => {
-                        out.push_str(&linkify_text_segment(&rest[ap..], names));
+                        out.push_str(&transform(&rest[ap..]));
                         break;
                     }
                 }
             }
             None => {
-                out.push_str(&linkify_text_segment(rest, names));
+                out.push_str(&transform(rest));
                 break;
             }
         }
     }
     out
+}
+
+fn linkify_mentions(html: &str, names: &[String]) -> String {
+    if names.is_empty() {
+        return html.to_string();
+    }
+    linkify_outside_anchors(html, |text| linkify_text_segment(text, names))
 }
 
 fn linkify_text_segment(text: &str, names: &[String]) -> String {
@@ -1062,31 +1067,7 @@ fn linkify_text_segment(text: &str, names: &[String]) -> String {
 }
 
 fn linkify_hashtags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() + 128);
-    let mut rest = html;
-    loop {
-        match rest.find("<a ") {
-            Some(ap) => {
-                out.push_str(&linkify_hashtags_in_text(&rest[..ap]));
-                match rest[ap..].find("</a>") {
-                    Some(cp) => {
-                        let anchor_end = ap + cp + 4;
-                        out.push_str(&rest[ap..anchor_end]);
-                        rest = &rest[anchor_end..];
-                    }
-                    None => {
-                        out.push_str(&linkify_hashtags_in_text(&rest[ap..]));
-                        break;
-                    }
-                }
-            }
-            None => {
-                out.push_str(&linkify_hashtags_in_text(rest));
-                break;
-            }
-        }
-    }
-    out
+    linkify_outside_anchors(html, linkify_hashtags_in_text)
 }
 
 fn linkify_hashtags_in_text(text: &str) -> String {

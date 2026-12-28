@@ -32,6 +32,27 @@ fn validate_config_value(field: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn config_column(field: &str) -> anyhow::Result<&'static str> {
+    match field {
+        "interval_minutes" => Ok("interval_minutes"),
+        "content_mode" => Ok("content_mode"),
+        "source_display" => Ok("source_display"),
+        "caption_above_media" => Ok("caption_above_media"),
+        "link_preview" => Ok("link_preview"),
+        _ => anyhow::bail!("unknown field: {}", field),
+    }
+}
+
+fn parse_interval_minutes(value: &str) -> anyhow::Result<i64> {
+    let v: i64 = value
+        .parse()
+        .map_err(|_| anyhow::anyhow!("interval_minutes must be numeric, got '{}'", value))?;
+    if !(1..=MAX_INTERVAL_MINUTES).contains(&v) {
+        anyhow::bail!("interval_minutes out of range: {}", v);
+    }
+    Ok(v)
+}
+
 pub async fn set_chat_config_field(
     db: &Db,
     chat_id: &str,
@@ -39,25 +60,20 @@ pub async fn set_chat_config_field(
     value: &str,
 ) -> anyhow::Result<()> {
     ensure_chat_config(db, chat_id).await?;
-    let sql = match field {
-        "interval_minutes" => "UPDATE chat_configs SET interval_minutes = ?, updated_at = datetime('now') WHERE chat_id = ?",
-        "content_mode" => "UPDATE chat_configs SET content_mode = ?, updated_at = datetime('now') WHERE chat_id = ?",
-        "source_display" => "UPDATE chat_configs SET source_display = ?, updated_at = datetime('now') WHERE chat_id = ?",
-        "caption_above_media" => "UPDATE chat_configs SET caption_above_media = ?, updated_at = datetime('now') WHERE chat_id = ?",
-        "link_preview" => "UPDATE chat_configs SET link_preview = ?, updated_at = datetime('now') WHERE chat_id = ?",
-        _ => anyhow::bail!("unknown field: {}", field),
-    };
+    let col = config_column(field)?;
+    let sql = format!(
+        "UPDATE chat_configs SET {col} = ?, updated_at = datetime('now') WHERE chat_id = ?"
+    );
     if field == "interval_minutes" {
-        let v: i64 = value
-            .parse()
-            .map_err(|_| anyhow::anyhow!("interval_minutes must be numeric, got '{}'", value))?;
-        if !(1..=MAX_INTERVAL_MINUTES).contains(&v) {
-            anyhow::bail!("interval_minutes out of range: {}", v);
-        }
-        sqlx::query(sql).bind(v).bind(chat_id).execute(db).await?;
+        let v = parse_interval_minutes(value)?;
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(v)
+            .bind(chat_id)
+            .execute(db)
+            .await?;
     } else {
         validate_config_value(field, value)?;
-        sqlx::query(sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(value)
             .bind(chat_id)
             .execute(db)
@@ -73,16 +89,36 @@ pub async fn set_feed_config_field(
     field: &str,
     value: Option<&str>,
 ) -> anyhow::Result<()> {
-    if value.is_none() {
-        let sql = match field {
-            "interval_minutes" => "UPDATE feed_configs SET interval_minutes = NULL, updated_at = datetime('now') WHERE chat_id = ? AND feed_url = ?",
-            "content_mode" => "UPDATE feed_configs SET content_mode = NULL, updated_at = datetime('now') WHERE chat_id = ? AND feed_url = ?",
-            "source_display" => "UPDATE feed_configs SET source_display = NULL, updated_at = datetime('now') WHERE chat_id = ? AND feed_url = ?",
-            "caption_above_media" => "UPDATE feed_configs SET caption_above_media = NULL, updated_at = datetime('now') WHERE chat_id = ? AND feed_url = ?",
-            "link_preview" => "UPDATE feed_configs SET link_preview = NULL, updated_at = datetime('now') WHERE chat_id = ? AND feed_url = ?",
-            _ => anyhow::bail!("unknown field: {}", field),
-        };
-        sqlx::query(sql)
+    let col = config_column(field)?;
+    if let Some(v) = value {
+        if field == "interval_minutes" {
+            let n = parse_interval_minutes(v)?;
+            let sql = format!(
+                "INSERT INTO feed_configs (chat_id, feed_url, {col}) VALUES (?1, ?2, ?3) ON CONFLICT(chat_id, feed_url) DO UPDATE SET {col} = excluded.{col}, updated_at = datetime('now')"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(chat_id)
+                .bind(feed_url)
+                .bind(n)
+                .execute(db)
+                .await?;
+        } else {
+            validate_config_value(field, v)?;
+            let sql = format!(
+                "INSERT INTO feed_configs (chat_id, feed_url, {col}) VALUES (?1, ?2, ?3) ON CONFLICT(chat_id, feed_url) DO UPDATE SET {col} = excluded.{col}, updated_at = datetime('now')"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(chat_id)
+                .bind(feed_url)
+                .bind(v)
+                .execute(db)
+                .await?;
+        }
+    } else {
+        let sql = format!(
+            "UPDATE feed_configs SET {col} = NULL, updated_at = datetime('now') WHERE chat_id = ? AND feed_url = ?"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(chat_id)
             .bind(feed_url)
             .execute(db)
@@ -94,37 +130,6 @@ pub async fn set_feed_config_field(
         .bind(feed_url)
         .execute(db)
         .await?;
-    } else if let Some(v) = value {
-        let sql = match field {
-            "interval_minutes" => "INSERT INTO feed_configs (chat_id, feed_url, interval_minutes) VALUES (?1, ?2, ?3) ON CONFLICT(chat_id, feed_url) DO UPDATE SET interval_minutes = excluded.interval_minutes, updated_at = datetime('now')",
-            "content_mode" => "INSERT INTO feed_configs (chat_id, feed_url, content_mode) VALUES (?1, ?2, ?3) ON CONFLICT(chat_id, feed_url) DO UPDATE SET content_mode = excluded.content_mode, updated_at = datetime('now')",
-            "source_display" => "INSERT INTO feed_configs (chat_id, feed_url, source_display) VALUES (?1, ?2, ?3) ON CONFLICT(chat_id, feed_url) DO UPDATE SET source_display = excluded.source_display, updated_at = datetime('now')",
-            "caption_above_media" => "INSERT INTO feed_configs (chat_id, feed_url, caption_above_media) VALUES (?1, ?2, ?3) ON CONFLICT(chat_id, feed_url) DO UPDATE SET caption_above_media = excluded.caption_above_media, updated_at = datetime('now')",
-            "link_preview" => "INSERT INTO feed_configs (chat_id, feed_url, link_preview) VALUES (?1, ?2, ?3) ON CONFLICT(chat_id, feed_url) DO UPDATE SET link_preview = excluded.link_preview, updated_at = datetime('now')",
-            _ => anyhow::bail!("unknown field: {}", field),
-        };
-        if field == "interval_minutes" {
-            let n: i64 = v
-                .parse()
-                .map_err(|_| anyhow::anyhow!("interval_minutes must be numeric, got '{}'", v))?;
-            if !(1..=MAX_INTERVAL_MINUTES).contains(&n) {
-                anyhow::bail!("interval_minutes out of range: {}", n);
-            }
-            sqlx::query(sql)
-                .bind(chat_id)
-                .bind(feed_url)
-                .bind(n)
-                .execute(db)
-                .await?;
-        } else {
-            validate_config_value(field, v)?;
-            sqlx::query(sql)
-                .bind(chat_id)
-                .bind(feed_url)
-                .bind(v)
-                .execute(db)
-                .await?;
-        }
     }
     Ok(())
 }

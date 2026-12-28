@@ -23,6 +23,36 @@ pub use subs::*;
 
 pub type Db = SqlitePool;
 
+// Shared settings SQL fragments (single owner for key/value statement shapes).
+pub(crate) const SQL_DELETE_SETTING: &str = "DELETE FROM settings WHERE key = ?";
+pub(crate) const SQL_DELETE_SETTINGS_PREFIX: &str = "DELETE FROM settings WHERE instr(key, ?) = 1";
+pub(crate) const SQL_SETTINGS_UPSERT: &str = r#"INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, datetime('now'))
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')"#;
+
+pub(crate) async fn delete_setting_keys_conn(
+    conn: &mut sqlx::SqliteConnection,
+    keys: &[String],
+) -> anyhow::Result<()> {
+    for key in keys {
+        sqlx::query(SQL_DELETE_SETTING)
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn delete_settings_prefix_conn(
+    conn: &mut sqlx::SqliteConnection,
+    prefix: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(SQL_DELETE_SETTINGS_PREFIX)
+        .bind(prefix)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 // Read-then-write transactions need the write lock up front; a deferred BEGIN fails instantly with
 // SQLITE_BUSY_SNAPSHOT in WAL mode when another connection commits between the read and the write.
 pub(crate) async fn begin_write(
@@ -121,17 +151,25 @@ pub const DEFAULT_CAPTION_ABOVE_MEDIA: i64 = 0;
 pub const DEFAULT_LINK_PREVIEW: i64 = 1;
 pub const MAX_INTERVAL_MINUTES: i64 = 1440;
 
-const EFFECTIVE_CONFIG_COLUMNS: &str =
-    "COALESCE(f.interval_minutes, c.interval_minutes, 30) AS interval_minutes, \
-     COALESCE(f.content_mode, c.content_mode, 'title_link') AS content_mode, \
-     COALESCE(f.source_display, c.source_display, 'source') AS source_display, \
-     COALESCE(f.caption_above_media, c.caption_above_media, 0) AS caption_above_media, \
-     COALESCE(f.link_preview, c.link_preview, 1) AS link_preview, \
-     f.interval_minutes IS NOT NULL AS iv_overridden, \
-     f.content_mode IS NOT NULL AS cm_overridden, \
-     f.source_display IS NOT NULL AS sd_overridden, \
-     f.caption_above_media IS NOT NULL AS cp_overridden, \
-     f.link_preview IS NOT NULL AS lp_overridden";
+fn effective_config_columns() -> String {
+    format!(
+        "COALESCE(f.interval_minutes, c.interval_minutes, {}) AS interval_minutes, \
+         COALESCE(f.content_mode, c.content_mode, '{}') AS content_mode, \
+         COALESCE(f.source_display, c.source_display, '{}') AS source_display, \
+         COALESCE(f.caption_above_media, c.caption_above_media, {}) AS caption_above_media, \
+         COALESCE(f.link_preview, c.link_preview, {}) AS link_preview, \
+         f.interval_minutes IS NOT NULL AS iv_overridden, \
+         f.content_mode IS NOT NULL AS cm_overridden, \
+         f.source_display IS NOT NULL AS sd_overridden, \
+         f.caption_above_media IS NOT NULL AS cp_overridden, \
+         f.link_preview IS NOT NULL AS lp_overridden",
+        DEFAULT_INTERVAL_MINUTES,
+        DEFAULT_CONTENT_MODE,
+        DEFAULT_SOURCE_DISPLAY,
+        DEFAULT_CAPTION_ABOVE_MEDIA,
+        DEFAULT_LINK_PREVIEW
+    )
+}
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ChatRow {
@@ -279,11 +317,7 @@ mod tests {
         assert_eq!(DEFAULT_CAPTION_ABOVE_MEDIA, 0);
         assert_eq!(DEFAULT_LINK_PREVIEW, 1);
 
-        let src = concat!(
-            include_str!("db.rs"),
-            include_str!("db/subs.rs"),
-            include_str!("db/configs.rs"),
-        );
+        let cols = effective_config_columns();
         for (field, value) in [
             ("interval_minutes", "30"),
             ("content_mode", "'title_link'"),
@@ -292,7 +326,7 @@ mod tests {
             ("link_preview", "1"),
         ] {
             let needle = format!("COALESCE(f.{field}, c.{field}, {value})");
-            assert!(src.contains(&needle), "missing SQL fallback: {needle}");
+            assert!(cols.contains(&needle), "missing SQL fallback: {needle}");
         }
     }
 

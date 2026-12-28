@@ -8,10 +8,9 @@ use crate::push::{ContentMode, SourceDisplay};
 use crate::state::AppState;
 use crate::ui::{
     back_close_row, chat_display_title, deliver, deliver_error_page, fmt_content_mode,
-    fmt_interval, fmt_source_display, load_sub_or_deliver, PageTarget,
+    fmt_interval, fmt_source_display, load_sub_or_deliver, on_off_label, override_mark, PageTarget,
 };
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn render_settings_page(
     bot: &Client,
     target: PageTarget<'_>,
@@ -31,11 +30,7 @@ pub(super) async fn render_settings_page(
     let iv_label = fmt_interval(lang, cfg.interval_minutes);
     let cm_label = fmt_content_mode(lang, &cfg.content_mode);
     let sd_label = fmt_source_display(lang, &cfg.source_display);
-    let lp_label = if cfg.link_preview != 0 {
-        i18n::t(lang, "on")
-    } else {
-        i18n::t(lang, "off")
-    };
+    let lp_label = on_off_label(lang, cfg.link_preview != 0);
 
     let title_html = crate::push::format_chat_title_html(&title, chat_id);
     let text = i18n::fill(
@@ -59,11 +54,7 @@ pub(super) async fn render_settings_page(
         vec![InlineKeyboardButton::callback(
             i18n::fill(
                 i18n::t(lang, "settings_caption"),
-                &[if cfg.caption_above_media != 0 {
-                    i18n::t(lang, "on")
-                } else {
-                    i18n::t(lang, "off")
-                }],
+                &[on_off_label(lang, cfg.caption_above_media != 0)],
             ),
             wire::config_page(CallbackOp::ConfigCaption, chat_id, ch_page, chlist_page),
         )],
@@ -144,6 +135,40 @@ async fn render_option_page(
     Ok(())
 }
 
+fn interval_rows(lang: Lang) -> Vec<Vec<(&'static str, String)>> {
+    vec![
+        vec![
+            (i18n::t(lang, "5min"), "5".into()),
+            (i18n::t(lang, "10min"), "10".into()),
+            (i18n::t(lang, "30min"), "30".into()),
+        ],
+        vec![
+            (i18n::t(lang, "3h"), "180".into()),
+            (i18n::t(lang, "6h"), "360".into()),
+            (i18n::t(lang, "12h"), "720".into()),
+        ],
+    ]
+}
+
+fn mode_rows(lang: Lang) -> Vec<Vec<(&'static str, String)>> {
+    vec![
+        vec![(i18n::t(lang, "mode_title_link"), "title_link".into())],
+        vec![(i18n::t(lang, "mode_title_summary"), "title_summary".into())],
+        vec![(i18n::t(lang, "mode_title_content"), "title_content".into())],
+        vec![(i18n::t(lang, "mode_title_only"), "title_only".into())],
+        vec![(i18n::t(lang, "mode_content_only"), "content_only".into())],
+        vec![(i18n::t(lang, "mode_media_only"), "media_only".into())],
+    ]
+}
+
+fn source_rows(lang: Lang) -> Vec<Vec<(&'static str, String)>> {
+    vec![
+        vec![(i18n::t(lang, "src_title"), "source".into())],
+        vec![(i18n::t(lang, "src_author"), "author".into())],
+        vec![(i18n::t(lang, "src_none"), "none".into())],
+    ]
+}
+
 pub(super) async fn render_settings_interval(
     bot: &Client,
     target: PageTarget<'_>,
@@ -162,18 +187,7 @@ pub(super) async fn render_settings_interval(
             i18n::t(lang, "interval_title"),
             &[&fmt_interval(lang, cfg.interval_minutes)],
         ),
-        rows: vec![
-            vec![
-                (i18n::t(lang, "5min"), "5".into()),
-                (i18n::t(lang, "10min"), "10".into()),
-                (i18n::t(lang, "30min"), "30".into()),
-            ],
-            vec![
-                (i18n::t(lang, "3h"), "180".into()),
-                (i18n::t(lang, "6h"), "360".into()),
-                (i18n::t(lang, "12h"), "720".into()),
-            ],
-        ],
+        rows: interval_rows(lang),
         current: cfg.interval_minutes.to_string(),
         overridden: false,
         require_override_for_mark: false,
@@ -205,14 +219,7 @@ pub(super) async fn render_settings_mode(
             i18n::t(lang, "mode_title"),
             &[fmt_content_mode(lang, &cfg.content_mode)],
         ),
-        rows: vec![
-            vec![(i18n::t(lang, "mode_title_link"), "title_link".into())],
-            vec![(i18n::t(lang, "mode_title_summary"), "title_summary".into())],
-            vec![(i18n::t(lang, "mode_title_content"), "title_content".into())],
-            vec![(i18n::t(lang, "mode_title_only"), "title_only".into())],
-            vec![(i18n::t(lang, "mode_content_only"), "content_only".into())],
-            vec![(i18n::t(lang, "mode_media_only"), "media_only".into())],
-        ],
+        rows: mode_rows(lang),
         current: content_mode_value(&cfg.content_mode).to_string(),
         overridden: false,
         require_override_for_mark: false,
@@ -244,11 +251,7 @@ pub(super) async fn render_settings_source(
             i18n::t(lang, "source_title"),
             &[fmt_source_display(lang, &cfg.source_display)],
         ),
-        rows: vec![
-            vec![(i18n::t(lang, "src_title"), "source".into())],
-            vec![(i18n::t(lang, "src_author"), "author".into())],
-            vec![(i18n::t(lang, "src_none"), "none".into())],
-        ],
+        rows: source_rows(lang),
         current: source_display_value(&cfg.source_display).to_string(),
         overridden: false,
         require_override_for_mark: false,
@@ -299,22 +302,11 @@ fn default_chat_config() -> db::ChatConfigRow {
 }
 
 pub(super) fn content_mode_value(m: &str) -> &'static str {
-    match ContentMode::from_str(m) {
-        ContentMode::TitleSummary => "title_summary",
-        ContentMode::TitleContent => "title_content",
-        ContentMode::TitleOnly => "title_only",
-        ContentMode::ContentOnly => "content_only",
-        ContentMode::MediaOnly => "media_only",
-        ContentMode::TitleLink => "title_link",
-    }
+    ContentMode::from_str(m).as_str()
 }
 
 pub(super) fn source_display_value(s: &str) -> &'static str {
-    match SourceDisplay::from_str(s) {
-        SourceDisplay::Author => "author",
-        SourceDisplay::None => "none",
-        SourceDisplay::Source => "source",
-    }
+    SourceDisplay::from_str(s).as_str()
 }
 
 pub(super) async fn render_feed_interval(
@@ -330,25 +322,10 @@ pub(super) async fn render_feed_interval(
         return Ok(());
     };
     let iv_label = fmt_interval(lang, cfg.interval_minutes);
-    let iv_mark = if cfg.iv_overridden {
-        "· ✏️"
-    } else {
-        "· 🔗"
-    };
+    let iv_mark = override_mark(cfg.iv_overridden, true);
     let spec = OptionPageSpec {
         title: i18n::fill(i18n::t(lang, "interval_title_feed"), &[&iv_label, iv_mark]),
-        rows: vec![
-            vec![
-                (i18n::t(lang, "5min"), "5".into()),
-                (i18n::t(lang, "10min"), "10".into()),
-                (i18n::t(lang, "30min"), "30".into()),
-            ],
-            vec![
-                (i18n::t(lang, "3h"), "180".into()),
-                (i18n::t(lang, "6h"), "360".into()),
-                (i18n::t(lang, "12h"), "720".into()),
-            ],
-        ],
+        rows: interval_rows(lang),
         current: cfg.interval_minutes.to_string(),
         overridden: cfg.iv_overridden,
         require_override_for_mark: true,
@@ -375,21 +352,10 @@ pub(super) async fn render_feed_mode(
         return Ok(());
     };
     let cm_label = fmt_content_mode(lang, &cfg.content_mode);
-    let cm_mark = if cfg.cm_overridden {
-        "· ✏️"
-    } else {
-        "· 🔗"
-    };
+    let cm_mark = override_mark(cfg.cm_overridden, true);
     let spec = OptionPageSpec {
         title: i18n::fill(i18n::t(lang, "mode_title_feed"), &[cm_label, cm_mark]),
-        rows: vec![
-            vec![(i18n::t(lang, "mode_title_link"), "title_link".into())],
-            vec![(i18n::t(lang, "mode_title_summary"), "title_summary".into())],
-            vec![(i18n::t(lang, "mode_title_content"), "title_content".into())],
-            vec![(i18n::t(lang, "mode_title_only"), "title_only".into())],
-            vec![(i18n::t(lang, "mode_content_only"), "content_only".into())],
-            vec![(i18n::t(lang, "mode_media_only"), "media_only".into())],
-        ],
+        rows: mode_rows(lang),
         current: content_mode_value(&cfg.content_mode).to_string(),
         overridden: cfg.cm_overridden,
         require_override_for_mark: true,
@@ -416,18 +382,10 @@ pub(super) async fn render_feed_source(
         return Ok(());
     };
     let sd_label = fmt_source_display(lang, &cfg.source_display);
-    let sd_mark = if cfg.sd_overridden {
-        "· ✏️"
-    } else {
-        "· 🔗"
-    };
+    let sd_mark = override_mark(cfg.sd_overridden, true);
     let spec = OptionPageSpec {
         title: i18n::fill(i18n::t(lang, "source_title_feed"), &[sd_label, sd_mark]),
-        rows: vec![
-            vec![(i18n::t(lang, "src_title"), "source".into())],
-            vec![(i18n::t(lang, "src_author"), "author".into())],
-            vec![(i18n::t(lang, "src_none"), "none".into())],
-        ],
+        rows: source_rows(lang),
         current: source_display_value(&cfg.source_display).to_string(),
         overridden: cfg.sd_overridden,
         require_override_for_mark: true,

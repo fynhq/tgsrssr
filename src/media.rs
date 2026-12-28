@@ -273,7 +273,13 @@ impl MediaKind {
                 return ext;
             }
         }
-        match mime {
+        let mime = mime
+            .split(';')
+            .next()
+            .unwrap_or(mime)
+            .trim()
+            .to_ascii_lowercase();
+        match mime.as_str() {
             "image/jpeg" | "image/jpg" => "jpg",
             "image/png" => "png",
             "image/gif" => "gif",
@@ -286,6 +292,18 @@ impl MediaKind {
             "video/mp4" => "mp4",
             "video/webm" => "webm",
             "video/quicktime" => "mov",
+            "application/pdf" => "pdf",
+            "application/zip" => "zip",
+            "application/json" => "json",
+            "text/plain" => "txt",
+            "audio/mpeg" | "audio/mp3" => "mp3",
+            "audio/mp4" | "audio/x-m4a" | "audio/m4a" => "m4a",
+            "audio/ogg" => "ogg",
+            "audio/opus" => "opus",
+            "audio/wav" | "audio/x-wav" => "wav",
+            "audio/aac" => "aac",
+            "audio/flac" | "audio/x-flac" => "flac",
+            "audio/amr" => "amr",
             _ => match self {
                 MediaKind::Image => "jpg",
                 MediaKind::Video => "mp4",
@@ -294,6 +312,28 @@ impl MediaKind {
         }
         .to_string()
     }
+}
+
+async fn file_starts_like_html(path: &std::path::Path) -> bool {
+    use tokio::io::AsyncReadExt;
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut head = [0u8; 512];
+    match file.read(&mut head).await {
+        Ok(n) => looks_like_html_head(&head[..n]),
+        Err(_) => false,
+    }
+}
+
+fn looks_like_html_head(head: &[u8]) -> bool {
+    let head = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    let text = String::from_utf8_lossy(head)
+        .trim_start()
+        .to_ascii_lowercase();
+    ["<!doctype html", "<html", "<head", "<body"]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
 }
 
 fn is_placeholder_image(url: &str) -> bool {
@@ -830,8 +870,10 @@ async fn download_cover_fallback(
         warn!(video_url = %raw_url, "no poster for failed video, entry stays text-only");
         return None;
     };
-    let cover_resolved = fetcher::resolve_url(state, &upgrade_image_url(&cover));
-    match download_one(
+    let direct_cover = upgrade_image_url(&cover);
+    let cover_resolved = fetcher::resolve_url(state, &direct_cover);
+    let via_relay = cover_resolved != direct_cover;
+    let mut cover_result = download_one(
         state,
         &cover_resolved,
         &MediaKind::Image,
@@ -841,8 +883,27 @@ async fn download_cover_fallback(
         Some(feed_url),
         max_bytes,
     )
-    .await
+    .await;
+    if via_relay
+        && matches!(
+            &cover_result,
+            Ok(DownloadOutcome::Empty) | Ok(DownloadOutcome::InvalidContent) | Err(_)
+        )
     {
+        warn!(relay_url = %cover_resolved, direct_url = %direct_cover, "cover relay download failed, retrying direct");
+        cover_result = download_one(
+            state,
+            &direct_cover,
+            &MediaKind::Image,
+            "image/unknown",
+            outbound,
+            allow_trusted_private,
+            Some(feed_url),
+            max_bytes,
+        )
+        .await;
+    }
+    match cover_result {
         Ok(DownloadOutcome::Item(item)) => {
             let size = item.size;
             out.items.push(item);
@@ -949,6 +1010,21 @@ pub async fn prepare_entry_media(
                 )
                 .await;
                 (r, Some("relay returned an empty response".to_string()))
+            }
+            Ok(DownloadOutcome::InvalidContent) if via_relay => {
+                warn!(relay_url = %url, direct_url = %direct_url, "relay returned invalid content, retrying direct");
+                let r = download_one(
+                    state,
+                    &direct_url,
+                    &kind,
+                    &mime,
+                    &outbound,
+                    allow_trusted_private,
+                    Some(feed_url),
+                    download_cap,
+                )
+                .await;
+                (r, Some("relay returned invalid content".to_string()))
             }
             Err(e) if via_relay => {
                 warn!(relay_url = %url, direct_url = %direct_url, error = format!("{:#}", e), "relay download failed, retrying direct");
@@ -1298,6 +1374,10 @@ async fn download_one(
         ext = detected.to_string();
     } else if *kind == MediaKind::Video && sniff_video_container(&tmp_path).is_none() {
         warn!(url = %url, "video content is not a recognized container, dropping");
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Ok(DownloadOutcome::InvalidContent);
+    } else if *kind == MediaKind::Other && file_starts_like_html(&tmp_path).await {
+        warn!(url = %url, "document/audio content looks like an HTML page, dropping");
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Ok(DownloadOutcome::InvalidContent);
     }
@@ -2531,5 +2611,30 @@ mod tests {
                 .any(|(u, _, _, _, _)| u == "https://example.com/a.jpg"),
             "urls: {urls:?}"
         );
+    }
+
+    #[test]
+    fn html_head_detection_rejects_error_pages() {
+        assert!(looks_like_html_head(
+            b"\xEF\xBB\xBF  <!DOCTYPE html><html></html>"
+        ));
+        assert!(looks_like_html_head(b" <html lang=\"en\">"));
+        assert!(!looks_like_html_head(b"%PDF-1.7"));
+        assert!(!looks_like_html_head(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\">"
+        ));
+    }
+
+    #[test]
+    fn document_and_audio_mimes_map_to_extensions() {
+        assert_eq!(
+            MediaKind::Other.ext("application/pdf", "https://e.com/file"),
+            "pdf"
+        );
+        assert_eq!(
+            MediaKind::Other.ext("audio/mpeg; charset=binary", "https://e.com/a"),
+            "mp3"
+        );
+        assert_eq!(MediaKind::Other.ext("audio/mp4", "https://e.com/a"), "m4a");
     }
 }

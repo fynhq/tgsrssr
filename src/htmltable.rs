@@ -282,12 +282,14 @@ fn sanitize_inline(html: &str) -> String {
                         }
                         _ => {}
                     }
+                    i += gt + 1;
+                    continue;
                 }
-                i += gt + 1;
-                continue;
             }
-            out.push_str(&normalize_text(rest));
-            break;
+            // Not a recognized tag (bare '<' in cell text): keep the character as text.
+            out.push_str(&normalize_text("<"));
+            i += 1;
+            continue;
         }
         let next = rest.find('<').map(|p| i + p).unwrap_or(html.len());
         out.push_str(&normalize_text(&html[i..next]));
@@ -412,6 +414,13 @@ mod tests {
         assert!(render_rich_table(html)
             .unwrap()
             .contains("<td>one<br/>two</td>"));
+    }
+
+    #[test]
+    fn bare_lt_in_cell_is_kept_as_text() {
+        let html = "<table><tr><th>A</th><th>B</th></tr><tr><td>1 < 2 and 3 > 0</td><td>x</td></tr></table>";
+        let out = render_rich_table(html).unwrap();
+        assert!(out.contains("<td>1 &lt; 2 and 3 &gt; 0</td>"), "out: {out}");
     }
 
     #[test]

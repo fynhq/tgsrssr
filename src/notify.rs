@@ -6,7 +6,7 @@ use vaegram::Client;
 use crate::db;
 use crate::i18n::{self, Lang};
 use crate::push;
-use crate::sendpolicy::{pace, SendRetryAction, SendRetryPolicy, SendRetryState};
+use crate::sendpolicy::{pace, wait_retry_action, SendRetryPolicy, SendRetryState};
 use crate::state::AppState;
 
 async fn send_message_with_pace_flood(
@@ -29,18 +29,11 @@ async fn send_message_with_pace_flood(
             Ok(_) => return None,
             Err(e) => {
                 let err = anyhow::Error::new(e);
-                match retry.next_action(&err) {
-                    SendRetryAction::RetryFlood { delay } => {
-                        warn!(
-                            chat_id = chat_id,
-                            wait_secs = delay.as_secs(),
-                            "notification flood control, backing off"
-                        );
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                    _ => return Some(err),
+                let action = retry.next_action(&err);
+                if wait_retry_action(chat_id, &err, action, "notification").await {
+                    continue;
                 }
+                return Some(err);
             }
         }
     }

@@ -110,10 +110,7 @@ pub async fn add_subscription_with_sent(
     .bind(feed_title)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM settings WHERE key = ?")
-        .bind(setting_key::send_fail(chat_id, feed_url))
-        .execute(&mut *tx)
-        .await?;
+    delete_setting_keys_conn(&mut tx, &[setting_key::send_fail(chat_id, feed_url)]).await?;
     sqlx::query("DELETE FROM outbox WHERE chat_id = ? AND feed_url = ?")
         .bind(chat_id)
         .bind(feed_url)
@@ -288,9 +285,10 @@ pub async fn get_effective_config(
     chat_id: &str,
     feed_url: &str,
 ) -> anyhow::Result<EffectiveConfig> {
+    let cols = super::effective_config_columns();
     let sql = format!(
         r#"SELECT ?1 AS chat_id, ?2 AS feed_url,
-                  {EFFECTIVE_CONFIG_COLUMNS}
+                  {cols}
            FROM (SELECT 1) AS base
            LEFT JOIN chat_configs c ON c.chat_id = ?1
            LEFT JOIN feed_configs f ON f.chat_id = ?1 AND f.feed_url = ?2"#
@@ -316,6 +314,9 @@ pub async fn get_effective_config(
     })
 }
 
+const SUBSCRIPTION_REACTIVATE_SET: &str =
+    "active = 1, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL, error_count = 0, last_error = NULL";
+
 // The UPDATE must also match chat_id: closes the TOCTOU window between the callback ownership guard and this write.
 pub async fn set_subscription_active(
     db: &Db,
@@ -325,13 +326,14 @@ pub async fn set_subscription_active(
 ) -> anyhow::Result<bool> {
     let mut tx = db.begin().await?;
     if active {
-        let res = sqlx::query(
-            "UPDATE subscriptions SET active = 1, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL, error_count = 0, last_error = NULL WHERE id = ? AND chat_id = ?",
-        )
-        .bind(sub_id)
-        .bind(chat_id)
-        .execute(&mut *tx)
-        .await?;
+        let sql = format!(
+            "UPDATE subscriptions SET {SUBSCRIPTION_REACTIVATE_SET} WHERE id = ? AND chat_id = ?"
+        );
+        let res = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(sub_id)
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
         if res.rows_affected() == 0 {
             tx.commit().await?;
             return Ok(false);
@@ -343,15 +345,14 @@ pub async fn set_subscription_active(
                 .fetch_optional(&mut *tx)
                 .await?;
         if let Some(feed_url) = feed_url {
-            for key in [
-                setting_key::auto_disable_notified(chat_id, &feed_url),
-                setting_key::send_fail(chat_id, &feed_url),
-            ] {
-                sqlx::query("DELETE FROM settings WHERE key = ?")
-                    .bind(key)
-                    .execute(&mut *tx)
-                    .await?;
-            }
+            delete_setting_keys_conn(
+                &mut tx,
+                &[
+                    setting_key::auto_disable_notified(chat_id, &feed_url),
+                    setting_key::send_fail(chat_id, &feed_url),
+                ],
+            )
+            .await?;
         }
     } else {
         let res = sqlx::query(
@@ -459,7 +460,7 @@ pub async fn reenable_due_auto_disabled(
     let send_heal: i64 = if allow_send_heal { 1 } else { 0 };
     let update = format!(
         "UPDATE subscriptions
-           SET active = 1, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL, error_count = 0, last_error = NULL
+           SET {SUBSCRIPTION_REACTIVATE_SET}
            WHERE {}
            RETURNING chat_id, feed_url",
         auto_disabled_due_predicate("?1", "?2", "?3")
@@ -471,15 +472,14 @@ pub async fn reenable_due_auto_disabled(
         .fetch_all(&mut *tx)
         .await?;
     for (chat_id, feed_url) in &due {
-        for key in [
-            setting_key::send_fail(chat_id, feed_url),
-            setting_key::auto_disable_notified(chat_id, feed_url),
-        ] {
-            sqlx::query("DELETE FROM settings WHERE key = ?")
-                .bind(key)
-                .execute(&mut *tx)
-                .await?;
-        }
+        delete_setting_keys_conn(
+            &mut tx,
+            &[
+                setting_key::send_fail(chat_id, feed_url),
+                setting_key::auto_disable_notified(chat_id, feed_url),
+            ],
+        )
+        .await?;
     }
     tx.commit().await?;
     Ok(due.len() as u64)
@@ -487,28 +487,19 @@ pub async fn reenable_due_auto_disabled(
 
 pub async fn resume_all_subscriptions(db: &Db, chat_id: &str) -> anyhow::Result<u64> {
     let mut tx = db.begin().await?;
-    let res = sqlx::query(
-        r#"UPDATE subscriptions
-           SET active = 1, auto_disabled = 0, disabled_at = NULL, disable_reason = NULL, error_count = 0, last_error = NULL
-           WHERE chat_id = ? AND active = 0"#,
-    )
-    .bind(chat_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
-        .bind(setting_key::chat_prefix(
-            setting_key::AUTO_DISABLE_NOTIFIED_PREFIX,
-            chat_id,
-        ))
+    let sql = format!(
+        "UPDATE subscriptions SET {SUBSCRIPTION_REACTIVATE_SET} WHERE chat_id = ? AND active = 0"
+    );
+    let res = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(chat_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
-        .bind(setting_key::chat_prefix(
-            setting_key::SEND_FAIL_PREFIX,
-            chat_id,
-        ))
-        .execute(&mut *tx)
-        .await?;
+    for prefix in [
+        setting_key::AUTO_DISABLE_NOTIFIED_PREFIX,
+        setting_key::SEND_FAIL_PREFIX,
+    ] {
+        delete_settings_prefix_conn(&mut tx, &setting_key::chat_prefix(prefix, chat_id)).await?;
+    }
     tx.commit().await?;
     Ok(res.rows_affected())
 }
@@ -547,11 +538,12 @@ pub async fn get_due_subscriptions(
     db: &Db,
     allowed_owner_ids: &[i64],
 ) -> anyhow::Result<(i64, Vec<(SubRow, EffectiveConfig)>)> {
+    let cols = super::effective_config_columns();
     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!(
         r#"SELECT COUNT(*) OVER() AS due_total,
                   s.id, s.chat_id, s.feed_url, s.feed_title, s.title_overridden, s.original_title, s.active, s.error_count, s.last_fetch_at, s.last_error,
                   s.http_etag, s.http_last_modified, s.auto_disabled, s.disabled_at,
-                  {EFFECTIVE_CONFIG_COLUMNS}
+                  {cols}
            FROM subscriptions s
            LEFT JOIN chat_configs c ON c.chat_id = s.chat_id
            LEFT JOIN feed_configs f ON f.chat_id = s.chat_id AND f.feed_url = s.feed_url
@@ -559,11 +551,12 @@ pub async fn get_due_subscriptions(
            WHERE s.active = 1 AND "#
     ));
     super::push_delivery_owner_filter(&mut qb, "ch", allowed_owner_ids);
-    qb.push(
-        r#" AND (s.last_fetch_at IS NULL OR (julianday('now') - julianday(s.last_fetch_at)) * 1440 >= COALESCE(f.interval_minutes, c.interval_minutes, 30))
+    qb.push(format!(
+        r#" AND (s.last_fetch_at IS NULL OR (julianday('now') - julianday(s.last_fetch_at)) * 1440 >= COALESCE(f.interval_minutes, c.interval_minutes, {}))
            ORDER BY (s.last_fetch_at IS NOT NULL) ASC, s.last_fetch_at ASC, s.id ASC
            LIMIT "#,
-    );
+        super::DEFAULT_INTERVAL_MINUTES
+    ));
     qb.push_bind(MAX_DUE_PER_CYCLE);
     let rows = qb.build_query_as::<DueRow>().fetch_all(db).await?;
 

@@ -91,6 +91,23 @@ pub(crate) enum PageTarget<'a> {
     EditMessage(i64, i32),
 }
 
+pub(crate) fn on_off_label(lang: Lang, value: bool) -> &'static str {
+    if value {
+        i18n::t(lang, "on")
+    } else {
+        i18n::t(lang, "off")
+    }
+}
+
+pub(crate) fn override_mark(overridden: bool, dotted: bool) -> &'static str {
+    match (dotted, overridden) {
+        (true, true) => "· ✏️",
+        (true, false) => "· 🔗",
+        (false, true) => "✏️",
+        (false, false) => "🔗",
+    }
+}
+
 pub(crate) fn close_kb(lang: Lang) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![close_row(lang)])
 }
@@ -114,7 +131,9 @@ pub(crate) async fn deliver(
         }
         PageTarget::Edit(q) => {
             if let Some((chat, mid)) = callback_message_location(q) {
-                crate::callbacks::answer_cb(bot, q.id).await.ok();
+                if !crate::callbacks::is_callback_answered() {
+                    crate::callbacks::answer_cb(bot, q.id).await.ok();
+                }
                 edit_or_send(bot, chat.id, mid, text, kb).await?;
             } else {
                 tracing::warn!(callback_id = %q.id, "deliver: callback has no chat message, cannot render page");
@@ -190,7 +209,7 @@ pub(crate) fn edit_failure_action(e: &vaegram::Error) -> EditFailureAction {
     if e.is_message_not_modified() {
         return EditFailureAction::AlreadyApplied;
     }
-    if crate::sendpolicy::classify_vaegram_error(e) == crate::sendpolicy::SendFailureClass::Fatal {
+    if crate::sendpolicy::classify_vaegram(e) == crate::sendpolicy::SendFailureClass::Fatal {
         EditFailureAction::SendNew
     } else {
         EditFailureAction::Stop
@@ -502,7 +521,7 @@ pub(crate) async fn render_feed_page(
     };
 
     let cfg = match db::get_effective_config(&state.db, &sub.chat_id, &sub.feed_url).await {
-        Ok(c) => Some(c),
+        Ok(c) => c,
         Err(e) => {
             tracing::warn!(sub_id, error = %e, "feed page config read failed");
             return deliver_error_page(bot, &target, lang, &format!("{:#}", e)).await;
@@ -532,33 +551,23 @@ pub(crate) async fn render_feed_page(
         }
     }
 
-    if let Some(c) = &cfg {
-        let iv_mark = if c.iv_overridden { "✏️" } else { "🔗" };
-        let cm_mark = if c.cm_overridden { "✏️" } else { "🔗" };
-        let sd_mark = if c.sd_overridden { "✏️" } else { "🔗" };
-        let cp_mark = if c.cp_overridden { "✏️" } else { "🔗" };
-        let lp_mark = if c.lp_overridden { "✏️" } else { "🔗" };
-        let iv_label = fmt_interval(lang, c.interval_minutes);
-        let cm_label = fmt_content_mode(lang, &c.content_mode);
-        let sd_label = fmt_source_display(lang, &c.source_display);
-        let cp_label = if c.caption_above_media {
-            i18n::t(lang, "on")
-        } else {
-            i18n::t(lang, "off")
-        };
-        let lp_label = if c.link_preview {
-            i18n::t(lang, "on")
-        } else {
-            i18n::t(lang, "off")
-        };
-        text.push_str(&i18n::fill(
-            i18n::t(lang, "feed_config"),
-            &[
-                &iv_label, iv_mark, cm_label, cm_mark, sd_label, sd_mark, cp_label, cp_mark,
-                lp_label, lp_mark,
-            ],
-        ));
-    }
+    let iv_mark = override_mark(cfg.iv_overridden, false);
+    let cm_mark = override_mark(cfg.cm_overridden, false);
+    let sd_mark = override_mark(cfg.sd_overridden, false);
+    let cp_mark = override_mark(cfg.cp_overridden, false);
+    let lp_mark = override_mark(cfg.lp_overridden, false);
+    let iv_label = fmt_interval(lang, cfg.interval_minutes);
+    let cm_label = fmt_content_mode(lang, &cfg.content_mode);
+    let sd_label = fmt_source_display(lang, &cfg.source_display);
+    let cp_label = on_off_label(lang, cfg.caption_above_media);
+    let lp_label = on_off_label(lang, cfg.link_preview);
+    text.push_str(&i18n::fill(
+        i18n::t(lang, "feed_config"),
+        &[
+            &iv_label, iv_mark, cm_label, cm_mark, sd_label, sd_mark, cp_label, cp_mark, lp_label,
+            lp_mark,
+        ],
+    ));
 
     let mut buttons: Vec<Vec<InlineKeyboardButton>> = Vec::new();
 
@@ -579,76 +588,51 @@ pub(crate) async fn render_feed_page(
         wire::source_action(wire::CallbackOp::SourceRename, sub_id, ch_page, chlist_page),
     )]);
 
-    if let Some(c) = &cfg {
-        buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::fill(
-                i18n::t(lang, "feed_interval"),
-                &[&fmt_interval(lang, c.interval_minutes)],
-            ),
-            wire::source_action(
-                wire::CallbackOp::SourceIntervalPage,
-                sub_id,
-                ch_page,
-                chlist_page,
-            ),
-        )]);
-        buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::fill(
-                i18n::t(lang, "feed_mode"),
-                &[fmt_content_mode(lang, &c.content_mode)],
-            ),
-            wire::source_action(
-                wire::CallbackOp::SourceModePage,
-                sub_id,
-                ch_page,
-                chlist_page,
-            ),
-        )]);
-        buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::fill(
-                i18n::t(lang, "feed_source"),
-                &[fmt_source_display(lang, &c.source_display)],
-            ),
-            wire::source_action(
-                wire::CallbackOp::SourceSourcePage,
-                sub_id,
-                ch_page,
-                chlist_page,
-            ),
-        )]);
-        buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::fill(
-                i18n::t(lang, "settings_caption"),
-                &[if c.caption_above_media {
-                    i18n::t(lang, "on")
-                } else {
-                    i18n::t(lang, "off")
-                }],
-            ),
-            wire::source_action(
-                wire::CallbackOp::SourceCaption,
-                sub_id,
-                ch_page,
-                chlist_page,
-            ),
-        )]);
-        buttons.push(vec![InlineKeyboardButton::callback(
-            i18n::fill(
-                i18n::t(lang, "settings_lp"),
-                &[if c.link_preview {
-                    i18n::t(lang, "on")
-                } else {
-                    i18n::t(lang, "off")
-                }],
-            ),
-            wire::source_action(
-                wire::CallbackOp::SourceLinkPreview,
-                sub_id,
-                ch_page,
-                chlist_page,
-            ),
-        )]);
-    }
+    buttons.push(vec![InlineKeyboardButton::callback(
+        i18n::fill(i18n::t(lang, "feed_interval"), &[&iv_label]),
+        wire::source_action(
+            wire::CallbackOp::SourceIntervalPage,
+            sub_id,
+            ch_page,
+            chlist_page,
+        ),
+    )]);
+    buttons.push(vec![InlineKeyboardButton::callback(
+        i18n::fill(i18n::t(lang, "feed_mode"), &[cm_label]),
+        wire::source_action(
+            wire::CallbackOp::SourceModePage,
+            sub_id,
+            ch_page,
+            chlist_page,
+        ),
+    )]);
+    buttons.push(vec![InlineKeyboardButton::callback(
+        i18n::fill(i18n::t(lang, "feed_source"), &[sd_label]),
+        wire::source_action(
+            wire::CallbackOp::SourceSourcePage,
+            sub_id,
+            ch_page,
+            chlist_page,
+        ),
+    )]);
+    buttons.push(vec![InlineKeyboardButton::callback(
+        i18n::fill(i18n::t(lang, "settings_caption"), &[cp_label]),
+        wire::source_action(
+            wire::CallbackOp::SourceCaption,
+            sub_id,
+            ch_page,
+            chlist_page,
+        ),
+    )]);
+    buttons.push(vec![InlineKeyboardButton::callback(
+        i18n::fill(i18n::t(lang, "settings_lp"), &[lp_label]),
+        wire::source_action(
+            wire::CallbackOp::SourceLinkPreview,
+            sub_id,
+            ch_page,
+            chlist_page,
+        ),
+    )]);
 
     {
         let fc = match db::get_feed_filter(&state.db, &sub.chat_id, &sub.feed_url).await {

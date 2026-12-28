@@ -78,27 +78,20 @@ pub(super) async fn fetch_command_feed_unchecked(
 }
 
 pub(super) fn sub_error_text(lang: Lang, err: CommandFetchError) -> String {
-    match err {
-        CommandFetchError::PlatformClosed(label) => {
-            i18n::fill(i18n::t(lang, "sub_platform_closed"), &[label])
-        }
-        CommandFetchError::SelfSource => i18n::t(lang, "sub_self_channel").to_string(),
-        CommandFetchError::CheckFailed(e) => i18n::fill(
-            i18n::t(lang, "sub_check_failed"),
-            &[&crate::htmltext::escape_html(&format!("{:#}", e))],
-        ),
-        CommandFetchError::Busy => i18n::fill(
-            i18n::t(lang, "sub_fetch_failed"),
-            &[i18n::t(lang, "platform_busy")],
-        ),
-        CommandFetchError::FetchFailed(e) => i18n::fill(
-            i18n::t(lang, "sub_fetch_failed"),
-            &[&crate::htmltext::escape_html(&format!("{:#}", e))],
-        ),
-    }
+    command_error_text(lang, err, ErrorTextStyle::Sub)
 }
 
 pub(super) fn test_error_text(lang: Lang, err: CommandFetchError) -> String {
+    command_error_text(lang, err, ErrorTextStyle::Test)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ErrorTextStyle {
+    Sub,
+    Test,
+}
+
+fn command_error_text(lang: Lang, err: CommandFetchError, style: ErrorTextStyle) -> String {
     match err {
         CommandFetchError::PlatformClosed(label) => {
             i18n::fill(i18n::t(lang, "sub_platform_closed"), &[label])
@@ -108,10 +101,20 @@ pub(super) fn test_error_text(lang: Lang, err: CommandFetchError) -> String {
             i18n::t(lang, "sub_check_failed"),
             &[&crate::htmltext::escape_html(&format!("{:#}", e))],
         ),
-        CommandFetchError::Busy => i18n::t(lang, "platform_busy").to_string(),
-        CommandFetchError::FetchFailed(e) => {
-            i18n::t(lang, "test_fetch_failed").replace("{:#}", &format!("{:#}", e))
-        }
+        CommandFetchError::Busy => match style {
+            ErrorTextStyle::Sub => i18n::fill(
+                i18n::t(lang, "sub_fetch_failed"),
+                &[i18n::t(lang, "platform_busy")],
+            ),
+            ErrorTextStyle::Test => i18n::t(lang, "platform_busy").to_string(),
+        },
+        CommandFetchError::FetchFailed(e) => match style {
+            ErrorTextStyle::Sub => i18n::fill(
+                i18n::t(lang, "sub_fetch_failed"),
+                &[&crate::htmltext::escape_html(&format!("{:#}", e))],
+            ),
+            ErrorTextStyle::Test => i18n::t_err(lang, "test_fetch_failed", &e),
+        },
     }
 }
 

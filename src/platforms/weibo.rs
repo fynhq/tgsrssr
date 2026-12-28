@@ -1037,39 +1037,36 @@ fn render_md_inline(text: &str) -> String {
 
     let s = RE_MD_ITALIC.replace_all(&s, "<i>$1</i>").to_string();
 
-    let mut s = s;
-    for (i, code) in codes.iter().enumerate() {
-        let token = format!("\u{FFFE}C{}\u{FFFE}", i);
-        s = s.replace(
-            &token,
-            &format!(
+    let code_html: Vec<String> = codes
+        .iter()
+        .map(|code| {
+            format!(
                 "<code>{}</code>",
                 crate::htmltext::escape_html(&crate::htmltext::decode_entities(code))
-            ),
-        );
-    }
+            )
+        })
+        .collect();
 
     let mut dropped_urls: Vec<String> = Vec::new();
-    for (i, (link_text, url)) in links.iter().enumerate() {
-        let token = format!("\u{FFFE}L{}\u{FFFE}", i);
-        let label = crate::htmltext::escape_html(&crate::htmltext::decode_entities(link_text));
-        let href = crate::htmltext::decode_entities(url);
-        if link_text.is_empty() || url.is_empty() {
-            dropped_urls.push(url.clone());
-            s = s.replace(&token, "");
-        } else if crate::htmltext::is_safe_href(&href) {
-            s = s.replace(
-                &token,
-                &format!(
+    let link_html: Vec<String> = links
+        .iter()
+        .map(|(link_text, url)| {
+            let label = crate::htmltext::escape_html(&crate::htmltext::decode_entities(link_text));
+            let href = crate::htmltext::decode_entities(url);
+            if link_text.is_empty() || url.is_empty() {
+                dropped_urls.push(url.clone());
+                String::new()
+            } else if crate::htmltext::is_safe_href(&href) {
+                format!(
                     "<a href=\"{}\">{}</a>",
                     crate::htmltext::escape_attr(&href),
                     label
-                ),
-            );
-        } else {
-            s = s.replace(&token, &label);
-        }
-    }
+                )
+            } else {
+                label
+            }
+        })
+        .collect();
     if !dropped_urls.is_empty() {
         warn!(
             count = dropped_urls.len(),
@@ -1077,11 +1074,48 @@ fn render_md_inline(text: &str) -> String {
             "weibo markdown: dropped empty-label/empty-url links (URLs not rendered)"
         );
     }
-    for (i, anchor) in anchors.iter().enumerate() {
-        s = s.replace(&format!("\u{FFFE}A{}\u{FFFE}", i), anchor);
-    }
 
-    s
+    replace_md_tokens(&s, |key| {
+        let (table_prefix, table): (&str, &[String]) = if key.starts_with('C') {
+            ("C", &code_html)
+        } else if key.starts_with('L') {
+            ("L", &link_html)
+        } else if key.starts_with('A') {
+            ("A", &anchors)
+        } else {
+            return None;
+        };
+        let idx = key.strip_prefix(table_prefix)?.parse::<usize>().ok()?;
+        table.get(idx).cloned()
+    })
+}
+
+// Single-pass replacement for \u{FFFE}<kind><index>\u{FFFE} tokens (linear in input length).
+fn replace_md_tokens(input: &str, mut lookup: impl FnMut(&str) -> Option<String>) -> String {
+    const TOKEN: char = '\u{FFFE}';
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(TOKEN) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + TOKEN.len_utf8()..];
+        let Some(end_rel) = after.find(TOKEN) else {
+            out.push(TOKEN);
+            rest = after;
+            continue;
+        };
+        let key = &after[..end_rel];
+        match lookup(key) {
+            Some(replacement) => out.push_str(&replacement),
+            None => {
+                out.push(TOKEN);
+                out.push_str(key);
+                out.push(TOKEN);
+            }
+        }
+        rest = &after[end_rel + TOKEN.len_utf8()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn render_weibo_inline(text: &str) -> String {
@@ -1216,11 +1250,10 @@ fn render_weibo_markdown(text: &str) -> String {
         .replace_all(&result, "\n\n")
         .to_string();
 
-    let mut result = result;
-    for (i, html) in pre_blocks.iter().enumerate() {
-        let token = format!("\u{FFFE}PB{}\u{FFFE}", i);
-        result = result.replace(&token, html);
-    }
+    let result = replace_md_tokens(&result, |key| {
+        let idx = key.strip_prefix("PB")?.parse::<usize>().ok()?;
+        pre_blocks.get(idx).cloned()
+    });
 
     result.trim().to_string()
 }

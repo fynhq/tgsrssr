@@ -323,7 +323,14 @@ pub(super) fn entry_summary(
     max_chars: usize,
     meta: Option<&crate::entrymeta::EntryMeta>,
 ) -> String {
-    let source = fetcher::entry_body_source(entry);
+    let (raw_source, plain) = fetcher::entry_body_source_and_plain(entry);
+    let escaped;
+    let source = if plain {
+        escaped = escape_html(raw_source);
+        escaped.as_str()
+    } else {
+        raw_source
+    };
     let capped = truncate_html_input(source, SUMMARY_INPUT_CAP);
     let mut html = fetcher::entry_body_html_from_source(capped, 100_000, meta);
     let (mut cut, mut truncated) = truncate_html_keep_links(&html, max_chars);

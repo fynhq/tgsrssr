@@ -1068,35 +1068,83 @@ fn split_plain_utf16(text: &str, limit: usize) -> Vec<String> {
     out
 }
 
+// The scan window must include a complete entity that starts just before the cut so raw-cut
+// entity handling matches scanning the whole remaining input (longest entity ref is < 35 units).
+const SCAN_PAD_UNITS: usize = 64;
+
+// First `limit + pad` units of `prefix + suffix`; prefix (reopened open tags) is always shorter
+// than the limit because usable cuts require head > openers and head + closers <= limit.
+fn render_scan_window(prefix: &str, suffix: &str, limit: usize) -> String {
+    let prefix_units = utf16_len(prefix);
+    let cap = limit.saturating_add(SCAN_PAD_UNITS);
+    let mut out = String::with_capacity(prefix.len() + cap);
+    out.push_str(take_utf16_prefix(prefix, cap));
+    let budget = cap.saturating_sub(prefix_units);
+    if budget > 0 {
+        out.push_str(take_utf16_prefix(suffix, budget));
+    }
+    out
+}
+
+fn push_plain_fallback(chunks: &mut Vec<String>, remaining: &str, limit: usize) {
+    let plain = strip_html_tags(remaining);
+    if utf16_len(&plain) > limit {
+        chunks.extend(
+            split_plain_utf16(&plain, limit)
+                .into_iter()
+                .map(|c| escape_html(&c)),
+        );
+    } else {
+        chunks.push(remaining.to_string());
+    }
+}
+
 pub fn split_html_safe(text: &str, limit: usize) -> Vec<String> {
     let limit = limit.max(1);
     let mut chunks: Vec<String> = Vec::new();
-    let mut remaining = text.to_string();
-
+    // Cursor view: `prefix` holds open tags reopened by the previous cut, followed by `text[pos..]`;
+    // tracking units incrementally avoids rebuilding the tail per chunk (O(n^2/limit) on large bodies).
+    let mut prefix = String::new();
+    let mut pos = 0usize;
+    let mut remaining_units = utf16_len(text);
     let mut iters = 0usize;
-    while utf16_len(&remaining) > limit {
+
+    while remaining_units > limit {
         iters += 1;
         if iters > 200_000 {
+            let remaining = format!("{}{}", prefix, &text[pos..]);
             tracing::warn!(
                 limit = limit,
-                remaining_units = utf16_len(&remaining),
+                remaining_units = remaining_units,
                 "split_html_safe hit the iteration guard; emitting an over-long remainder"
             );
             chunks.push(remaining);
             return chunks;
         }
-        let scan = scan_split_candidates(&remaining, limit);
+        let window = render_scan_window(&prefix, &text[pos..], limit);
+        let prefix_bytes = prefix.len();
+        let scan = scan_split_candidates(&window, limit);
         let usable = |c: &&CutCandidate| {
-            utf16_len(&remaining[..c.pos]) + utf16_len(&c.closers) <= limit
-                && utf16_len(&remaining[..c.pos]) > utf16_len(&c.openers)
+            let head_units = utf16_len(&window[..c.pos]);
+            head_units + utf16_len(&c.closers) <= limit && head_units > utf16_len(&c.openers)
         };
         if let Some(c) = scan.best.iter().flatten().find(usable) {
-            chunks.push(format!("{}{}", &remaining[..c.pos], c.closers));
-            remaining = format!("{}{}", c.openers, &remaining[c.pos..]);
+            let Some(consumed) = c.pos.checked_sub(prefix_bytes) else {
+                let remaining = format!("{}{}", prefix, &text[pos..]);
+                push_plain_fallback(&mut chunks, &remaining, limit);
+                return chunks;
+            };
+            let head_units = utf16_len(&window[..c.pos]);
+            let openers_units = utf16_len(&c.openers);
+            chunks.push(format!("{}{}", &window[..c.pos], c.closers));
+            pos += consumed;
+            prefix.clear();
+            prefix.push_str(&c.openers);
+            remaining_units = remaining_units - head_units + openers_units;
             continue;
         }
         let mut budget = limit;
-        let (mut cut, mut cut_stack) = scan_raw_cut(&remaining, budget);
+        let (mut cut, mut cut_stack) = scan_raw_cut(&window, budget);
         for _ in 0..8 {
             if cut == 0 {
                 break;
@@ -1106,7 +1154,7 @@ pub fn split_html_safe(text: &str, limit: usize) -> Vec<String> {
                 .rev()
                 .map(|(n, _)| utf16_len(&format!("</{n}>")))
                 .sum();
-            if utf16_len(&remaining[..cut]) + closers_len <= limit {
+            if utf16_len(&window[..cut]) + closers_len <= limit {
                 break;
             }
             let new_budget = limit.saturating_sub(closers_len).max(1);
@@ -1114,26 +1162,18 @@ pub fn split_html_safe(text: &str, limit: usize) -> Vec<String> {
                 break;
             }
             budget = new_budget;
-            let next = scan_raw_cut(&remaining, budget);
+            let next = scan_raw_cut(&window, budget);
             cut = next.0;
             cut_stack = next.1;
         }
         if cut == 0 {
+            let remaining = format!("{}{}", prefix, &text[pos..]);
             tracing::warn!(
                 limit = limit,
-                remaining_units = utf16_len(&remaining),
+                remaining_units = remaining_units,
                 "split_html_safe found no safe raw cut; falling back to plain text"
             );
-            let plain = strip_html_tags(&remaining);
-            if utf16_len(&plain) > limit {
-                chunks.extend(
-                    split_plain_utf16(&plain, limit)
-                        .into_iter()
-                        .map(|c| escape_html(&c)),
-                );
-            } else {
-                chunks.push(remaining);
-            }
+            push_plain_fallback(&mut chunks, &remaining, limit);
             return chunks;
         }
         let openers: String = cut_stack.iter().map(|(_, t)| t.as_str()).collect();
@@ -1142,8 +1182,9 @@ pub fn split_html_safe(text: &str, limit: usize) -> Vec<String> {
             .rev()
             .map(|(n, _)| format!("</{n}>"))
             .collect();
-        let head_len = utf16_len(&remaining[..cut]);
+        let head_len = utf16_len(&window[..cut]);
         if head_len + utf16_len(&closers) > limit || head_len <= utf16_len(&openers) {
+            let remaining = format!("{}{}", prefix, &text[pos..]);
             tracing::warn!(
                 limit = limit,
                 head_units = head_len,
@@ -1151,24 +1192,26 @@ pub fn split_html_safe(text: &str, limit: usize) -> Vec<String> {
                 openers_units = utf16_len(&openers),
                 "split_html_safe cannot make progress within the limit; falling back to plain text"
             );
-            let plain = strip_html_tags(&remaining);
-            if utf16_len(&plain) > limit {
-                chunks.extend(
-                    split_plain_utf16(&plain, limit)
-                        .into_iter()
-                        .map(|c| escape_html(&c)),
-                );
-            } else {
-                chunks.push(remaining);
-            }
+            push_plain_fallback(&mut chunks, &remaining, limit);
             return chunks;
         }
-        chunks.push(format!("{}{}", &remaining[..cut], closers));
-        remaining = format!("{}{}", openers, &remaining[cut..]);
+        let Some(consumed) = cut.checked_sub(prefix_bytes) else {
+            let remaining = format!("{}{}", prefix, &text[pos..]);
+            push_plain_fallback(&mut chunks, &remaining, limit);
+            return chunks;
+        };
+        let openers_units = utf16_len(&openers);
+        chunks.push(format!("{}{}", &window[..cut], closers));
+        pos += consumed;
+        prefix = openers;
+        remaining_units = remaining_units - head_len + openers_units;
     }
 
-    if !remaining.is_empty() {
-        chunks.push(remaining);
+    if remaining_units > 0 {
+        let remaining = format!("{}{}", prefix, &text[pos..]);
+        if !remaining.is_empty() {
+            chunks.push(remaining);
+        }
     }
     chunks
 }
@@ -1882,5 +1925,31 @@ second paragraph</a> tail"#;
         for c in &out {
             assert!(visible_len(c) <= 10, "chunk exceeds limit: {c}");
         }
+    }
+
+    #[test]
+    fn split_html_safe_many_long_anchor_tags_stays_fast_and_bounded() {
+        // Guards against the quadratic rebuild of the remaining input per chunk.
+        let href = "a".repeat(1000);
+        let mut html = String::with_capacity(600 * href.len());
+        for _ in 0..600 {
+            html.push_str("<a href=\"https://e.com/");
+            html.push_str(&href);
+            html.push_str("\">x</a>");
+        }
+        let out = split_html_safe(&html, 2048);
+        assert!(out.len() >= 300, "expected many chunks, got {}", out.len());
+        for c in &out {
+            assert!(
+                utf16_len(c) <= 2048,
+                "chunk exceeds limit: {} units",
+                utf16_len(c)
+            );
+            assert_eq!(c.matches("<a ").count(), c.matches("</a>").count());
+        }
+        assert_eq!(
+            out.iter().map(|c| c.matches('x').count()).sum::<usize>(),
+            600
+        );
     }
 }

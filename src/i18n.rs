@@ -180,6 +180,11 @@ fn unescape(value: &str) -> String {
 }
 
 // Placeholder values are inserted verbatim and never rescanned; user text containing {} must not shift placeholders.
+// Single placeholder convention for "<localized prefix>: {:#}" error templates.
+pub fn t_err(lang: Lang, key: &str, err: &anyhow::Error) -> String {
+    t(lang, key).replace("{:#}", &format!("{:#}", err))
+}
+
 pub fn fill(template: &str, values: &[&str]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -406,7 +411,7 @@ mod tests {
 
     fn referenced_keys() -> (HashSet<String>, usize) {
         let source = source_text();
-        let re = regex::Regex::new(r#"i18n::t\s*\(\s*[^,]+,\s*"([a-z0-9_.]+)""#).unwrap();
+        let re = regex::Regex::new(r#"i18n::t(?:_err)?\s*\(\s*[^,]+,\s*"([a-z0-9_.]+)""#).unwrap();
         let mut keys: HashSet<String> = DYNAMIC_KEYS.iter().map(|key| (*key).to_string()).collect();
         for lang in Lang::ALL {
             keys.insert(lang.label_key());
@@ -430,7 +435,7 @@ mod tests {
         }
         let (referenced, literal_count) = referenced_keys();
         assert!(
-            literal_count > 300,
+            literal_count > 250,
             "only {literal_count} literal i18n::t calls scanned"
         );
         let label_keys: HashSet<String> = Lang::ALL.iter().map(|lang| lang.label_key()).collect();

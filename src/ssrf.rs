@@ -63,6 +63,14 @@ pub async fn ssrf_check(url: &str) -> SsrfOutcome {
     lookup_classify(host, port).await.0
 }
 
+// Single lower-cased URL host extraction (scheme/userinfo/port ignored).
+pub(crate) fn host_lower(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()?
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+}
+
 pub fn ssrf_check_literal(url: &str) -> SsrfOutcome {
     let Ok(u) = url::Url::parse(url) else {
         return SsrfOutcome::InvalidUrl;
@@ -90,15 +98,23 @@ pub fn ssrf_check_literal(url: &str) -> SsrfOutcome {
 }
 
 pub fn proxy_host_denied(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.trim().to_ascii_lowercase();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    let host = host.trim_end_matches('.');
     if host.is_empty() {
         return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_private_ip(&ip);
     }
     if !host.contains('.') {
         return true;
     }
     const EXACT: &[&str] = &["metadata.google.internal", "metadata.goog", "instance-data"];
-    if EXACT.contains(&host.as_str()) {
+    if EXACT.contains(&host) {
         return true;
     }
     const SUFFIXES: &[&str] = &[
@@ -328,6 +344,10 @@ mod tests {
         }
         assert!(!proxy_host_denied("example.com"));
         assert!(!proxy_host_denied("cdn.example.com."));
+        assert!(!proxy_host_denied("[2606:2800:220:1:248:1893:25c8:1946]"));
+        assert!(!proxy_host_denied("2606:2800:220:1:248:1893:25c8:1946"));
+        assert!(proxy_host_denied("[::1]"));
+        assert!(proxy_host_denied("[fe80::1]"));
     }
 
     #[test]

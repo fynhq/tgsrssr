@@ -38,13 +38,11 @@ pub async fn upsert_chat(
     .bind(added_by)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
-        .bind(setting_key::chat_prefix(
-            setting_key::SEND_FAIL_PREFIX,
-            chat_id,
-        ))
-        .execute(&mut *tx)
-        .await?;
+    delete_settings_prefix_conn(
+        &mut tx,
+        &setting_key::chat_prefix(setting_key::SEND_FAIL_PREFIX, chat_id),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -59,10 +57,7 @@ pub(super) async fn cleanup_chat_settings_keys(
         setting_key::STALE_ZERO_PREFIX,
         setting_key::SEND_FAIL_PREFIX,
     ] {
-        sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
-            .bind(setting_key::chat_prefix(prefix, chat_id))
-            .execute(&mut *conn)
-            .await?;
+        delete_settings_prefix_conn(&mut *conn, &setting_key::chat_prefix(prefix, chat_id)).await?;
     }
     Ok(())
 }
@@ -72,19 +67,16 @@ pub(super) async fn cleanup_feed_settings_keys(
     chat_id: &str,
     feed_url: &str,
 ) -> anyhow::Result<()> {
-    for key in [
-        setting_key::auto_disable_notified(chat_id, feed_url),
-        setting_key::stale_zero(chat_id, feed_url),
-        setting_key::send_fail(chat_id, feed_url),
-    ] {
-        sqlx::query("DELETE FROM settings WHERE key = ?")
-            .bind(key)
-            .execute(&mut *conn)
-            .await?;
-    }
-    sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
-        .bind(setting_key::media_dl_fail_prefix(chat_id, feed_url))
-        .execute(&mut *conn)
+    delete_setting_keys_conn(
+        conn,
+        &[
+            setting_key::auto_disable_notified(chat_id, feed_url),
+            setting_key::stale_zero(chat_id, feed_url),
+            setting_key::send_fail(chat_id, feed_url),
+        ],
+    )
+    .await?;
+    delete_settings_prefix_conn(conn, &setting_key::media_dl_fail_prefix(chat_id, feed_url))
         .await?;
     Ok(())
 }
@@ -94,10 +86,11 @@ pub(super) async fn clear_auto_disable_notified(
     chat_id: &str,
     feed_url: &str,
 ) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM settings WHERE key = ?")
-        .bind(setting_key::auto_disable_notified(chat_id, feed_url))
-        .execute(&mut *conn)
-        .await?;
+    delete_setting_keys_conn(
+        conn,
+        &[setting_key::auto_disable_notified(chat_id, feed_url)],
+    )
+    .await?;
     Ok(())
 }
 
@@ -178,10 +171,7 @@ pub async fn migrate_chat_id(db: &Db, old_chat_id: &str, new_chat_id: &str) -> a
         .bind(&old_prefix)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM settings WHERE instr(key, ?) = 1")
-            .bind(&old_prefix)
-            .execute(&mut *tx)
-            .await?;
+        delete_settings_prefix_conn(&mut tx, &old_prefix).await?;
     }
 
     tx.commit().await?;

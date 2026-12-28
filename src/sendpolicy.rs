@@ -50,7 +50,7 @@ fn io_class(io: &std::io::Error) -> SendFailureClass {
     }
 }
 
-fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
+pub fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
     use SendFailureClass::*;
     match e {
         Error::Rpc(rpc) => {
@@ -102,10 +102,6 @@ fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
         },
         _ => Fatal,
     }
-}
-
-pub fn classify_vaegram_error(err: &vaegram::Error) -> SendFailureClass {
-    classify_vaegram(err)
 }
 
 pub fn classify_send_error(err: &anyhow::Error) -> SendFailureClass {
@@ -273,6 +269,39 @@ impl SendRetryState {
             _ => SendRetryAction::GiveUp,
         }
     }
+}
+
+// Shared wait/log step for Flood/Transient actions; returns true when the caller should retry.
+pub async fn wait_retry_action(
+    chat_id: i64,
+    err: &anyhow::Error,
+    action: SendRetryAction,
+    scope: &str,
+) -> bool {
+    let (flood, delay) = match action {
+        SendRetryAction::RetryFlood { delay } => (true, delay),
+        SendRetryAction::RetryTransient { delay } => (false, delay),
+        _ => return false,
+    };
+    if flood {
+        tracing::warn!(
+            chat_id = chat_id,
+            scope = scope,
+            wait_secs = delay.as_secs(),
+            error = %format!("{:#}", err),
+            "flood control, backing off"
+        );
+    } else {
+        tracing::warn!(
+            chat_id = chat_id,
+            scope = scope,
+            backoff = delay.as_secs(),
+            error = %format!("{:#}", err),
+            "transient send error, backing off"
+        );
+    }
+    tokio::time::sleep(delay).await;
+    true
 }
 
 pub const SEND_BACKOFF_SECS: [u64; 3] = [2, 5, 10];

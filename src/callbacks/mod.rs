@@ -65,6 +65,12 @@ pub(crate) fn answer_cb<'a>(
     bot.answer_callback_query(qid)
 }
 
+pub(crate) fn is_callback_answered() -> bool {
+    CALLBACK_ANSWERED
+        .try_with(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
 pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> ResponseResult<()> {
     let qid = q.id;
     let data = if q.data.is_empty() {
@@ -180,8 +186,8 @@ pub async fn handle_callback(bot: Client, q: CallbackQuery, state: AppState) -> 
     let res: ResponseResult<()> = CALLBACK_ANSWERED
         .scope(answered.clone(), async {
         match cb.op {
-        op if dispatch::is_config_op(op) => dispatch::config(&ctx).await?,
-        op if dispatch::is_source_op(op) => dispatch::source(&ctx).await?,
+        op if op.is_config_op() => dispatch::config(&ctx).await?,
+        op if op.is_source_op() => dispatch::source(&ctx).await?,
         data::CallbackOp::Channel => {
             if let Some(target) = cb.args.id {
                 render_channel_page(&bot, PageTarget::Edit(&q), target, &state, cb.args.ch_page, cb.args.chlist_page, lang).await?;
@@ -339,9 +345,7 @@ pub(super) async fn fetch_sub_or_toast(
         }
         Err(e) => {
             answer_cb(bot, qid)
-                .text(toast_text(
-                    i18n::t(lang, "op_failed").replace("{:#}", &format!("{:#}", e)),
-                ))
+                .text(toast_text(i18n::t_err(lang, "op_failed", &e)))
                 .await
                 .ok();
             None
@@ -468,10 +472,13 @@ mod tests {
         let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         CALLBACK_ANSWERED
             .scope(answered.clone(), async {
+                assert!(!is_callback_answered());
                 let _ = answer_cb(&bot, 1).await;
+                assert!(is_callback_answered());
             })
             .await;
         assert!(answered.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!is_callback_answered());
 
         let untouched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         CALLBACK_ANSWERED.scope(untouched.clone(), async {}).await;

@@ -107,6 +107,8 @@ fn normalize_bare_url(raw: &str) -> Option<(String, String)> {
 
 const MAX_LINKS_PER_BODY: usize = 2000;
 const MAX_BARE_URL_CHARS: usize = 2048;
+// Over-long anchor hrefs degrade to plain text so one tag cannot dominate the split window.
+const MAX_ANCHOR_HREF_CHARS: usize = 2048;
 
 fn linkify_bare_urls(text: &str, links: &mut Vec<(String, String)>) -> String {
     let mut out = String::with_capacity(text.len());
@@ -400,8 +402,7 @@ pub fn resolve_url(state: &AppState, raw: &str) -> String {
     if cfg.img_relay_base_url.is_empty() {
         return raw.to_string();
     }
-    if let Ok(u) = Url::parse(raw) {
-        let host = u.host_str().unwrap_or_default().to_lowercase();
+    if let Some(host) = crate::ssrf::host_lower(raw) {
         if crate::config::host_in_list(&host, &cfg.img_relay_domains) {
             return format!("{}/{}", cfg.img_relay_base_url.trim_end_matches('/'), raw);
         }
@@ -500,22 +501,47 @@ pub(crate) fn entry_body_html_with_mode(
     meta: Option<&crate::entrymeta::EntryMeta>,
     table_mode: TableMode,
 ) -> String {
-    entry_body_html_from_source_with_mode(entry_body_source(entry), max, meta, table_mode)
+    let (source, plain) = entry_body_source_and_plain(entry);
+    if plain {
+        let escaped = crate::htmltext::escape_html(source);
+        return entry_body_html_from_source_with_mode(&escaped, max, meta, table_mode);
+    }
+    entry_body_html_from_source_with_mode(source, max, meta, table_mode)
+}
+
+// Atom `type="text"` (and omitted type) is mapped by feed-rs to text/plain; only HTML bodies
+// may go through the tag/entity parser, plain text must be escaped first.
+pub(crate) fn entry_body_source_and_plain(entry: &Entry) -> (&str, bool) {
+    let non_blank = |s: &str| !s.trim().is_empty();
+    if let Some(content) = entry.content.as_ref() {
+        if let Some(body) = content.body.as_deref() {
+            if non_blank(body) {
+                return (
+                    body,
+                    content
+                        .content_type
+                        .as_str()
+                        .eq_ignore_ascii_case("text/plain"),
+                );
+            }
+        }
+    }
+    if let Some(summary) = entry.summary.as_ref() {
+        if non_blank(&summary.content) {
+            return (
+                &summary.content,
+                summary
+                    .content_type
+                    .as_str()
+                    .eq_ignore_ascii_case("text/plain"),
+            );
+        }
+    }
+    ("", false)
 }
 
 pub fn entry_body_source(entry: &Entry) -> &str {
-    let non_blank = |s: &str| !s.trim().is_empty();
-    if let Some(body) = entry.content.as_ref().and_then(|c| c.body.as_deref()) {
-        if non_blank(body) {
-            return body;
-        }
-    }
-    if let Some(summary) = entry.summary.as_ref().map(|s| s.content.as_str()) {
-        if non_blank(summary) {
-            return summary;
-        }
-    }
-    ""
+    entry_body_source_and_plain(entry).0
 }
 
 pub(crate) fn entry_body_html_from_source(
@@ -650,7 +676,7 @@ pub(crate) fn html_to_telegram_html_with(html: &str, table_mode: TableMode) -> S
         let text = crate::htmltext::decode_entities(&strip_tags(&inner));
         let text = text.trim().to_string();
         let idx = links.len();
-        if idx >= MAX_LINKS_PER_BODY {
+        if idx >= MAX_LINKS_PER_BODY || crate::htmltext::utf16_len(&href) > MAX_ANCHOR_HREF_CHARS {
             buf.push_str(&crate::htmltext::escape_html(&text));
             last = whole.end();
             continue;
@@ -1424,6 +1450,26 @@ mod tests {
         assert!(out.contains("普通文本"), "out: {}", out);
         assert!(out.contains("第二行"), "out: {}", out);
         assert!(!out.contains("img.example.com"), "img leaked: {}", out);
+    }
+
+    #[test]
+    fn entry_body_html_escapes_plain_text_content() {
+        let mut entry = entry_with_body_html("a < b > c & <b>raw</b> &amp;");
+        entry.content.as_mut().unwrap().content_type = "text/plain".parse().unwrap();
+        let out = entry_body_html(&entry, 100_000, None);
+        assert!(out.contains("a &lt; b &gt; c"), "out: {out}");
+        assert!(out.contains("&lt;b&gt;raw&lt;/b&gt;"), "out: {out}");
+        assert!(!out.contains("<b>raw</b>"), "plain tag rendered: {out}");
+        assert!(out.contains("&amp;amp;"), "extra decode: {out}");
+    }
+
+    #[test]
+    fn overlong_anchor_href_degrades_to_text() {
+        let href = format!("https://example.com/{}", "x".repeat(2100));
+        let html = format!(r#"<a href="{href}">link text</a>"#);
+        let out = html_to_telegram_html(&html);
+        assert!(out.contains("link text"), "out: {out}");
+        assert!(!out.contains("<a href"), "long href kept as anchor: {out}");
     }
 
     #[test]

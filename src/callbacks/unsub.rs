@@ -38,11 +38,7 @@ pub(super) async fn handle_unsub_callback(
 
     if let Err(e) = db::delete_subscription(&state.db, sub_id).await {
         answer_cb(bot, qid)
-            .text(toast_text(i18n::t(lang, "op_failed").replacen(
-                "{:#}",
-                &format!("{:#}", e),
-                1,
-            )))
+            .text(toast_text(i18n::t_err(lang, "op_failed", &e)))
             .await
             .ok();
         return Ok(());
@@ -245,11 +241,7 @@ pub(super) async fn handle_unsub_all_callback(
         Ok(s) => s,
         Err(e) => {
             answer_cb(bot, qid)
-                .text(toast_text(i18n::t(lang, "op_failed").replacen(
-                    "{:#}",
-                    &format!("{:#}", e),
-                    1,
-                )))
+                .text(toast_text(i18n::t_err(lang, "op_failed", &e)))
                 .await
                 .ok();
             return Ok(());
@@ -305,11 +297,7 @@ pub(super) async fn handle_unsub_all_callback(
                 "failed to delete all subscriptions (transaction rolled back)"
             );
             answer_cb(bot, qid)
-                .text(toast_text(i18n::t(lang, "op_failed").replacen(
-                    "{:#}",
-                    &format!("{:#}", e),
-                    1,
-                )))
+                .text(toast_text(i18n::t_err(lang, "op_failed", &e)))
                 .await
                 .ok();
             if let Err(render_err) = render_unsub_all_confirm(

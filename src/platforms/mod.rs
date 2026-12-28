@@ -269,10 +269,7 @@ pub fn find_platform(id: &str) -> Option<&'static PlatformDef> {
 }
 
 fn api_authority(url: &str) -> Option<String> {
-    let u = url::Url::parse(url).ok()?;
-    let host = u.host_str()?.to_lowercase();
-    let port = u.port_or_known_default().unwrap_or(80);
-    Some(format!("{}://{}:{}", u.scheme(), host, port))
+    crate::httpfollow::url_authority(url)
 }
 
 fn is_sensitive_header(name: &str) -> bool {

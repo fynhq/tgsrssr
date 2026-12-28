@@ -85,86 +85,104 @@ impl CallbackOp {
     }
 
     pub(crate) fn parse(raw: &str) -> Option<Self> {
-        Some(match raw {
-            "ch" => Self::Channel,
-            "chlist" => Self::ChannelList,
-            "lang" => Self::Language,
-            "unsub" => Self::Unsub,
-            "unsubpg" => Self::UnsubPage,
-            "unsuballask" => Self::UnsubAllAsk,
-            "unsuball" => Self::UnsubAll,
-            "resumeall" => Self::ResumeAll,
-            "cfg" => Self::Config,
-            "cfgi" => Self::ConfigInterval,
-            "cfgm" => Self::ConfigMode,
-            "cfgs" => Self::ConfigSource,
-            "cfglp" => Self::ConfigLinkPreview,
-            "cfgcp" => Self::ConfigCaption,
-            "cfgiv" => Self::ConfigIntervalValue,
-            "cfgmv" => Self::ConfigModeValue,
-            "cfgsv" => Self::ConfigSourceValue,
-            "src" => Self::Source,
-            "srcpause" => Self::SourcePause,
-            "srcresume" => Self::SourceResume,
-            "srcrename" => Self::SourceRename,
-            "srcfip" => Self::SourceIntervalPage,
-            "srcfmp" => Self::SourceModePage,
-            "srcfsp" => Self::SourceSourcePage,
-            "srcfcp" => Self::SourceCaption,
-            "srcflp" => Self::SourceLinkPreview,
-            "srcfilter" => Self::SourceFilter,
-            "srcftoggle" => Self::SourceFilterToggle,
-            "srcfmode" => Self::SourceFilterMode,
-            "srcfkw" => Self::SourceFilterKeywords,
-            "srcfi" => Self::SourceIntervalValue,
-            "srcfm" => Self::SourceModeValue,
-            "srcfs" => Self::SourceSourceValue,
-            "ck" => Self::Cookies,
-            "cancelop" => Self::CancelOp,
-            "page" => Self::Page,
-            _ => return None,
-        })
+        ALL_OPS.into_iter().find(|op| op.as_str() == raw)
+    }
+
+    pub(crate) fn is_config_op(self) -> bool {
+        matches!(
+            self,
+            Self::Config
+                | Self::ConfigInterval
+                | Self::ConfigMode
+                | Self::ConfigSource
+                | Self::ConfigLinkPreview
+                | Self::ConfigCaption
+                | Self::ResumeAll
+                | Self::ConfigIntervalValue
+                | Self::ConfigModeValue
+                | Self::ConfigSourceValue
+        )
+    }
+
+    pub(crate) fn is_source_op(self) -> bool {
+        matches!(
+            self,
+            Self::Source
+                | Self::SourcePause
+                | Self::SourceResume
+                | Self::SourceRename
+                | Self::SourceIntervalPage
+                | Self::SourceModePage
+                | Self::SourceSourcePage
+                | Self::SourceCaption
+                | Self::SourceLinkPreview
+                | Self::SourceFilter
+                | Self::SourceFilterToggle
+                | Self::SourceFilterMode
+                | Self::SourceFilterKeywords
+                | Self::SourceIntervalValue
+                | Self::SourceModeValue
+                | Self::SourceSourceValue
+        )
     }
 
     pub(crate) fn guard_target(self) -> GuardTarget {
+        if self.is_config_op() {
+            return GuardTarget::Chat;
+        }
+        if self.is_source_op() || self == Self::Unsub {
+            return GuardTarget::Sub;
+        }
         match self {
-            Self::Channel
-            | Self::Config
-            | Self::ConfigInterval
-            | Self::ConfigMode
-            | Self::ConfigSource
-            | Self::ConfigLinkPreview
-            | Self::ConfigCaption
-            | Self::ResumeAll
-            | Self::ConfigIntervalValue
-            | Self::ConfigModeValue
-            | Self::ConfigSourceValue
-            | Self::UnsubPage
-            | Self::UnsubAllAsk
-            | Self::UnsubAll => GuardTarget::Chat,
-            Self::Source
-            | Self::SourcePause
-            | Self::SourceResume
-            | Self::SourceRename
-            | Self::SourceIntervalPage
-            | Self::SourceModePage
-            | Self::SourceSourcePage
-            | Self::SourceCaption
-            | Self::SourceLinkPreview
-            | Self::SourceFilter
-            | Self::SourceFilterToggle
-            | Self::SourceFilterMode
-            | Self::SourceFilterKeywords
-            | Self::SourceIntervalValue
-            | Self::SourceModeValue
-            | Self::SourceSourceValue
-            | Self::Unsub => GuardTarget::Sub,
+            Self::Channel | Self::UnsubPage | Self::UnsubAllAsk | Self::UnsubAll => {
+                GuardTarget::Chat
+            }
             Self::ChannelList | Self::Language | Self::Cookies | Self::CancelOp | Self::Page => {
                 GuardTarget::None
             }
+            _ => GuardTarget::None,
         }
     }
 }
+
+const ALL_OPS: [CallbackOp; 36] = [
+    CallbackOp::Channel,
+    CallbackOp::ChannelList,
+    CallbackOp::Language,
+    CallbackOp::Unsub,
+    CallbackOp::UnsubPage,
+    CallbackOp::UnsubAllAsk,
+    CallbackOp::UnsubAll,
+    CallbackOp::ResumeAll,
+    CallbackOp::Config,
+    CallbackOp::ConfigInterval,
+    CallbackOp::ConfigMode,
+    CallbackOp::ConfigSource,
+    CallbackOp::ConfigLinkPreview,
+    CallbackOp::ConfigCaption,
+    CallbackOp::ConfigIntervalValue,
+    CallbackOp::ConfigModeValue,
+    CallbackOp::ConfigSourceValue,
+    CallbackOp::Source,
+    CallbackOp::SourcePause,
+    CallbackOp::SourceResume,
+    CallbackOp::SourceRename,
+    CallbackOp::SourceIntervalPage,
+    CallbackOp::SourceModePage,
+    CallbackOp::SourceSourcePage,
+    CallbackOp::SourceCaption,
+    CallbackOp::SourceLinkPreview,
+    CallbackOp::SourceFilter,
+    CallbackOp::SourceFilterToggle,
+    CallbackOp::SourceFilterMode,
+    CallbackOp::SourceFilterKeywords,
+    CallbackOp::SourceIntervalValue,
+    CallbackOp::SourceModeValue,
+    CallbackOp::SourceSourceValue,
+    CallbackOp::Cookies,
+    CallbackOp::CancelOp,
+    CallbackOp::Page,
+];
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CallbackArgs<'a> {

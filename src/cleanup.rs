@@ -190,6 +190,9 @@ pub async fn enforce_media_quota(
 
     // outbox_protected paths must never be deleted; if the set cannot be read, skip media cleanup (fail closed).
     let protected = Arc::new(outbox_protected.clone());
+    // Only media archives under outbound/ may be deleted; MEDIA_DIR may be misconfigured to a
+    // directory that also holds the database or backups.
+    let quota_root = config.media_dir.join("outbound");
     let mut freed = 0u64;
     let mut deleted_files = 0u64;
     let mut remaining = total;
@@ -199,10 +202,10 @@ pub async fn enforce_media_quota(
         if remaining <= max_bytes {
             break;
         }
-        let media_dir = config.media_dir.clone();
+        let root = quota_root.clone();
         let protected = Arc::clone(&protected);
         let batch = tokio::task::spawn_blocking(move || {
-            oldest_candidates(&media_dir, QUOTA_BATCH_FILES, &protected, recent_cutoff)
+            oldest_candidates(&root, QUOTA_BATCH_FILES, &protected, recent_cutoff)
         })
         .await?;
         if batch.is_empty() {
@@ -212,9 +215,6 @@ pub async fn enforce_media_quota(
         for (_mtime, path, size) in batch {
             if remaining <= max_bytes {
                 break;
-            }
-            if outbox_protected.contains(&path) {
-                continue;
             }
             match fs::remove_file(&path).await {
                 Ok(()) => {

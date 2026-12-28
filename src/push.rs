@@ -12,7 +12,9 @@ use crate::htmltext::{merge_adjacent_blockquotes, split_html};
 use crate::i18n::Lang;
 use crate::media::{MediaItem, MediaKind};
 use crate::richmsg::{self, RichMedia, RichMediaKind};
-use crate::sendpolicy::{pace, SendFailureClass, SendRetryAction, SendRetryPolicy, SendRetryState};
+use crate::sendpolicy::{
+    pace, wait_retry_action, SendFailureClass, SendRetryAction, SendRetryPolicy, SendRetryState,
+};
 
 pub use crate::htmltext::{
     escape_attr, escape_html, format_chat_id_html, format_chat_title_html,
@@ -131,21 +133,12 @@ pub async fn send_poll(
             Ok(m) => break m,
             Err(e) => {
                 let err = anyhow::Error::new(e);
-                match retry.next_action(&err) {
-                    SendRetryAction::RetryFlood { delay } => {
-                        tracing::warn!(chat_id = chat_id, wait_secs = delay.as_secs(), error = %format!("{:#}", err), "poll send flood control, backing off");
-                        tokio::time::sleep(delay).await;
-                        pace(chat_id).await;
-                        continue;
-                    }
-                    SendRetryAction::RetryTransient { delay } => {
-                        tracing::warn!(chat_id = chat_id, backoff = delay.as_secs(), error = %format!("{:#}", err), "poll send transient error, backing off");
-                        tokio::time::sleep(delay).await;
-                        pace(chat_id).await;
-                        continue;
-                    }
-                    _ => return Err(err),
+                let action = retry.next_action(&err);
+                if wait_retry_action(chat_id, &err, action, "poll").await {
+                    pace(chat_id).await;
+                    continue;
                 }
+                return Err(err);
             }
         }
     };
@@ -293,12 +286,12 @@ pub enum ContentMode {
 
 impl ContentMode {
     pub const CANONICAL: [&'static str; 6] = [
-        "title_link",
-        "title_summary",
-        "title_content",
-        "title_only",
-        "content_only",
-        "media_only",
+        Self::TitleLink.as_str(),
+        Self::TitleSummary.as_str(),
+        Self::TitleContent.as_str(),
+        Self::TitleOnly.as_str(),
+        Self::ContentOnly.as_str(),
+        Self::MediaOnly.as_str(),
     ];
 
     pub fn from_str(s: &str) -> Self {
@@ -309,6 +302,17 @@ impl ContentMode {
             "content_only" | "contentonly" => Self::ContentOnly,
             "media_only" | "mediaonly" => Self::MediaOnly,
             _ => Self::TitleLink,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TitleLink => "title_link",
+            Self::TitleSummary => "title_summary",
+            Self::TitleContent => "title_content",
+            Self::TitleOnly => "title_only",
+            Self::ContentOnly => "content_only",
+            Self::MediaOnly => "media_only",
         }
     }
 
@@ -329,13 +333,25 @@ pub enum SourceDisplay {
 }
 
 impl SourceDisplay {
-    pub const CANONICAL: [&'static str; 3] = ["source", "author", "none"];
+    pub const CANONICAL: [&'static str; 3] = [
+        Self::Source.as_str(),
+        Self::Author.as_str(),
+        Self::None.as_str(),
+    ];
 
     pub fn from_str(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
             "author" => Self::Author,
             "none" => Self::None,
             _ => Self::Source,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Author => "author",
+            Self::None => "none",
         }
     }
 }
@@ -433,7 +449,6 @@ async fn try_send_rich_text(
     send_rich_once(bot, chat_id, html, Vec::new()).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn try_send_rich_media(
     bot: &Client,
     chat_id: i64,
@@ -479,6 +494,9 @@ async fn try_send_rich_media(
 
 // One owner for the file_id cache key layout: <content hash>:<send mode>.
 const FILE_ID_DOC_MODE: &str = "doc";
+const FILE_ID_PHOTO_MODE: &str = "photo";
+const FILE_ID_GIF_MODE: &str = "gif";
+const FILE_ID_VIDEO_MODE: &str = "video";
 
 fn file_id_key(content_hash: &str, mode: &str) -> String {
     format!("{}:{}", content_hash, mode)
@@ -576,15 +594,15 @@ fn message_file_id_for(msg: &Message, mode: &str) -> Option<String> {
     use vaegram::types::Media;
     let media = msg.media.as_ref()?;
     match mode {
-        "video" => match media {
+        FILE_ID_VIDEO_MODE => match media {
             Media::Video(v) => Some(v.file_id.clone()),
             _ => None,
         },
-        "gif" => match media {
+        FILE_ID_GIF_MODE => match media {
             Media::Animation(a) => Some(a.file_id.clone()),
             _ => None,
         },
-        "doc" => match media {
+        FILE_ID_DOC_MODE => match media {
             Media::Document(d) => Some(d.file_id.clone()),
             _ => None,
         },
@@ -597,9 +615,9 @@ fn message_file_id_for(msg: &Message, mode: &str) -> Option<String> {
 
 fn group_item_mode(m: &MediaItem) -> &'static str {
     match m.kind {
-        MediaKind::Video => "video",
-        _ if m.is_gif => "gif",
-        _ => "photo",
+        MediaKind::Video => FILE_ID_VIDEO_MODE,
+        _ if m.is_gif => FILE_ID_GIF_MODE,
+        _ => FILE_ID_PHOTO_MODE,
     }
 }
 
@@ -612,9 +630,9 @@ async fn cache_file_id(db: &Db, item: &MediaItem, mode: &str, file_id: Option<St
 
 async fn invalidate_op_cache(db: &Db, op: &RichOp<'_>) {
     let items: Vec<(&MediaItem, &str)> = match op {
-        RichOp::Photo(p) => vec![(p, "photo")],
-        RichOp::Gif(g) => vec![(g, "gif")],
-        RichOp::Video(v) => vec![(v, "video")],
+        RichOp::Photo(p) => vec![(p, FILE_ID_PHOTO_MODE)],
+        RichOp::Gif(g) => vec![(g, FILE_ID_GIF_MODE)],
+        RichOp::Video(v) => vec![(v, FILE_ID_VIDEO_MODE)],
         RichOp::Group(items) => items.iter().map(|m| (*m, group_item_mode(m))).collect(),
     };
     for (item, mode) in items {
@@ -956,15 +974,16 @@ impl TailDelivery {
         let rt_caption = if rt_is_sole_carrier { caption } else { "" };
         let rt_reply_to = self.reply_to();
         let rt_ops = build_rich_ops(rt_photos, &[], &[]);
-        match send_rich_ops_with_retry(
+        match send_rich_ops(
             bot,
             db,
             chat_id,
             rt_caption,
             caption_above,
             &rt_ops,
+            0,
             rt_reply_to,
-            "rt_images",
+            None,
         )
         .await
         {
@@ -1023,7 +1042,7 @@ impl TailDelivery {
         }
         let reply_to = self.reply_to();
         for chunk in chunks {
-            if let Err(e) = send_chunk_with_retry(bot, chat_id, chunk, false, reply_to).await {
+            if let Err(e) = send_single_html(bot, chat_id, chunk, false, reply_to).await {
                 if self.caption_delivered || self.has_carrier() {
                     tracing::warn!(
                         chat_id = chat_id,
@@ -1338,8 +1357,7 @@ pub async fn send_entry_with_media(
         let gif_ops = build_rich_ops(&[], &gifs, &[]);
         let reply_to = tail.reply_to();
         if let Err((_, _, e)) =
-            send_rich_ops_with_retry(bot, db, chat_id, "", false, &gif_ops, reply_to, "rich_gifs")
-                .await
+            send_rich_ops(bot, db, chat_id, "", false, &gif_ops, 0, reply_to, None).await
         {
             tracing::warn!(
                 chat_id = chat_id,
@@ -1352,15 +1370,16 @@ pub async fn send_entry_with_media(
     }
 
     if !rich_delivered && !rich_ops.is_empty() {
-        let rich = send_rich_ops_with_retry(
+        let rich = send_rich_ops(
             bot,
             db,
             chat_id,
             &caption,
             caption_above,
             &rich_ops,
+            0,
             None,
-            "main",
+            None,
         )
         .await;
         match rich {
@@ -1494,15 +1513,14 @@ async fn send_doc_group(
     caption: &str,
     reply_to: Option<i32>,
 ) -> Result<Vec<Message>, (Vec<Message>, anyhow::Error)> {
-    let caption = normalize_blockquote_fold(caption);
-    let caption = caption.as_str();
-
     if docs.len() == 1 {
         let m = send_doc_msg(bot, db, chat_id, docs[0], caption, reply_to)
             .await
             .map_err(|e| (Vec::new(), e))?;
         return Ok(vec![m]);
     }
+    let caption = normalize_blockquote_fold(caption);
+    let caption = caption.as_str();
 
     let mut all_msgs: Vec<Message> = Vec::new();
     let mut first_msg_id: Option<i32> = None;
@@ -1512,9 +1530,10 @@ async fn send_doc_group(
         let reply_msg_id = if gi > 0 { first_msg_id } else { reply_to };
 
         if chunk.len() == 1 {
-            let m = send_doc_msg(bot, db, chat_id, chunk[0], group_caption, reply_msg_id)
-                .await
-                .map_err(|e| (all_msgs.clone(), e))?;
+            let m =
+                send_doc_msg_normalized(bot, db, chat_id, chunk[0], group_caption, reply_msg_id)
+                    .await
+                    .map_err(|e| (all_msgs.clone(), e))?;
             if first_msg_id.is_none() {
                 first_msg_id = Some(m.id);
             }
@@ -1536,7 +1555,7 @@ async fn send_doc_group(
             |use_cache, use_thumbs| async move {
                 let mut inputs = Vec::with_capacity(chunk.len());
                 for d in chunk.iter() {
-                    inputs.push(resolve_input(db, d, "doc", use_cache).await?);
+                    inputs.push(resolve_input(db, d, FILE_ID_DOC_MODE, use_cache).await?);
                 }
                 let mut thumb_data: Vec<Option<(String, Vec<u8>)>> =
                     Vec::with_capacity(chunk.len());
@@ -1573,7 +1592,13 @@ async fn send_doc_group(
         .await
         .map_err(|e| (all_msgs.clone(), e))?;
         for (m, d) in msgs.iter().zip(chunk.iter()) {
-            cache_file_id(db, d, "doc", message_file_id_for(m, "doc")).await;
+            cache_file_id(
+                db,
+                d,
+                FILE_ID_DOC_MODE,
+                message_file_id_for(m, FILE_ID_DOC_MODE),
+            )
+            .await;
         }
         if first_msg_id.is_none() {
             first_msg_id = msgs.first().map(|m| m.id);
@@ -1598,32 +1623,28 @@ where
     loop {
         match attempt(retry.use_file_id(), retry.use_thumbnail()).await {
             Ok(v) => return Ok(v),
-            Err(e) => match retry.next_action(&e) {
-                SendRetryAction::DropFileIdCache => {
-                    for key in keys {
-                        db::invalidate_cached_file_id(db, key).await.ok();
+            Err(e) => {
+                let action = retry.next_action(&e);
+                match action {
+                    SendRetryAction::DropFileIdCache => {
+                        for key in keys {
+                            db::invalidate_cached_file_id(db, key).await.ok();
+                        }
+                        pace(chat_id).await;
+                        continue;
                     }
-                    pace(chat_id).await;
-                    continue;
+                    SendRetryAction::DropThumbnail => {
+                        tracing::warn!(chat_id = chat_id, error = %format!("{:#}", e), "thumbnail rejected, retrying without it");
+                        continue;
+                    }
+                    SendRetryAction::RetryFlood { .. } | SendRetryAction::RetryTransient { .. } => {
+                        wait_retry_action(chat_id, &e, action, "doc").await;
+                        pace(chat_id).await;
+                        continue;
+                    }
+                    _ => return Err(e),
                 }
-                SendRetryAction::DropThumbnail => {
-                    tracing::warn!(chat_id = chat_id, error = %format!("{:#}", e), "thumbnail rejected, retrying without it");
-                    continue;
-                }
-                SendRetryAction::RetryFlood { delay } => {
-                    tracing::warn!(chat_id = chat_id, wait_secs = delay.as_secs(), error = %format!("{:#}", e), "send flood control, backing off");
-                    tokio::time::sleep(delay).await;
-                    pace(chat_id).await;
-                    continue;
-                }
-                SendRetryAction::RetryTransient { delay } => {
-                    tracing::warn!(chat_id = chat_id, backoff = delay.as_secs(), error = %format!("{:#}", e), "send transient error, backing off");
-                    tokio::time::sleep(delay).await;
-                    pace(chat_id).await;
-                    continue;
-                }
-                _ => return Err(e),
-            },
+            }
         }
     }
 }
@@ -1636,9 +1657,19 @@ async fn send_doc_msg(
     caption: &str,
     reply_to: Option<i32>,
 ) -> anyhow::Result<Message> {
-    pace(chat_id).await;
     let caption = normalize_blockquote_fold(caption);
-    let caption = caption.as_str();
+    send_doc_msg_normalized(bot, db, chat_id, d, &caption, reply_to).await
+}
+
+async fn send_doc_msg_normalized(
+    bot: &Client,
+    db: &Db,
+    chat_id: i64,
+    d: &MediaItem,
+    caption: &str,
+    reply_to: Option<i32>,
+) -> anyhow::Result<Message> {
+    pace(chat_id).await;
     let key = file_id_key(&d.content_hash, FILE_ID_DOC_MODE);
     let m = send_with_full_retry(
         db,
@@ -1646,7 +1677,7 @@ async fn send_doc_msg(
         std::slice::from_ref(&key),
         d.thumb_path.is_some(),
         |use_cache, attach_thumb| async move {
-            let inp = resolve_input(db, d, "doc", use_cache).await?;
+            let inp = resolve_input(db, d, FILE_ID_DOC_MODE, use_cache).await?;
             let thumb_data = match (&d.thumb_path, attach_thumb) {
                 (Some(tp), true) => thumb_bytes(tp).await,
                 _ => None,
@@ -1672,7 +1703,13 @@ async fn send_doc_msg(
         },
     )
     .await?;
-    cache_file_id(db, d, "doc", message_file_id_for(&m, "doc")).await;
+    cache_file_id(
+        db,
+        d,
+        FILE_ID_DOC_MODE,
+        message_file_id_for(&m, FILE_ID_DOC_MODE),
+    )
+    .await;
     Ok(m)
 }
 
@@ -1717,8 +1754,14 @@ async fn send_rich_ops(
                         RichOp::Photo(item)
                     };
                     let split_caption = if j == 0 { op_caption } else { "" };
+                    // Flat reply rule: the first op replies to the caller-provided target, later
+                    // items of that op also reference that target when present (never chain).
                     let split_reply_to = if j == 0 {
                         reply_to
+                    } else if i == 0 {
+                        reply_first_to
+                            .or_else(|| first_msg.as_ref().map(|m| m.id))
+                            .or(resume_anchor)
                     } else {
                         first_msg.as_ref().map(|m| m.id).or(resume_anchor)
                     };
@@ -1755,32 +1798,6 @@ async fn send_rich_ops(
     Ok((ops.len(), first_msg))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_rich_ops_with_retry(
-    bot: &Client,
-    db: &Db,
-    chat_id: i64,
-    caption: &str,
-    caption_above: bool,
-    ops: &[RichOp<'_>],
-    reply_first_to: Option<i32>,
-    _ctx: &str,
-) -> Result<(usize, Option<Message>), RichSendFailure> {
-    send_rich_ops(
-        bot,
-        db,
-        chat_id,
-        caption,
-        caption_above,
-        ops,
-        0,
-        reply_first_to,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn send_op(
     bot: &Client,
     db: &Db,
@@ -1802,7 +1819,7 @@ async fn send_op(
                 false,
                 true,
                 |cache_enabled, _attach_thumb| async move {
-                    let inp = resolve_photo_input(db, p, "photo", cache_enabled).await?;
+                    let inp = resolve_photo_input(db, p, FILE_ID_PHOTO_MODE, cache_enabled).await?;
                     let mut req = bot.send_photo(chat_id, inp.source()?);
                     if !caption.is_empty() {
                         req = req.caption(caption).parse_mode(ParseMode::Html);
@@ -1817,7 +1834,13 @@ async fn send_op(
                 },
             )
             .await?;
-            cache_file_id(db, p, "photo", message_file_id_for(&m, "photo")).await;
+            cache_file_id(
+                db,
+                p,
+                FILE_ID_PHOTO_MODE,
+                message_file_id_for(&m, FILE_ID_PHOTO_MODE),
+            )
+            .await;
             Ok(vec![m])
         }
         RichOp::Gif(g) => {
@@ -1828,7 +1851,7 @@ async fn send_op(
                 false,
                 true,
                 |cache_enabled, _attach_thumb| async move {
-                    let inp = resolve_input(db, g, "gif", cache_enabled).await?;
+                    let inp = resolve_input(db, g, FILE_ID_GIF_MODE, cache_enabled).await?;
                     let mut req = bot.send_animation(chat_id, inp.source()?);
                     if let Some(name) = inp.file_name() {
                         req = req.file_name(name.to_string());
@@ -1846,7 +1869,13 @@ async fn send_op(
                 },
             )
             .await?;
-            cache_file_id(db, g, "gif", message_file_id_for(&m, "gif")).await;
+            cache_file_id(
+                db,
+                g,
+                FILE_ID_GIF_MODE,
+                message_file_id_for(&m, FILE_ID_GIF_MODE),
+            )
+            .await;
             Ok(vec![m])
         }
         RichOp::Video(v) => {
@@ -1857,7 +1886,7 @@ async fn send_op(
                 v.thumb_path.is_some(),
                 true,
                 |cache_enabled, attach_thumb| async move {
-                    let inp = resolve_input(db, v, "video", cache_enabled).await?;
+                    let inp = resolve_input(db, v, FILE_ID_VIDEO_MODE, cache_enabled).await?;
                     let thumb_data = match (&v.thumb_path, attach_thumb) {
                         (Some(tp), true) => thumb_bytes(tp).await,
                         _ => None,
@@ -1886,7 +1915,13 @@ async fn send_op(
                 },
             )
             .await?;
-            cache_file_id(db, v, "video", message_file_id_for(&m, "video")).await;
+            cache_file_id(
+                db,
+                v,
+                FILE_ID_VIDEO_MODE,
+                message_file_id_for(&m, FILE_ID_VIDEO_MODE),
+            )
+            .await;
             Ok(vec![m])
         }
         RichOp::Group(items) => {
@@ -2020,30 +2055,26 @@ where
             Err(e) if !retry_media_empty && crate::sendpolicy::is_media_empty_error(&e) => {
                 return Err(e);
             }
-            Err(e) => match retry.next_action(&e) {
-                SendRetryAction::DropThumbnail => {
-                    tracing::warn!(chat_id = chat_id, error = %format!("{:#}", e), "thumbnail rejected, retrying without it");
-                    continue;
+            Err(e) => {
+                let action = retry.next_action(&e);
+                match action {
+                    SendRetryAction::DropThumbnail => {
+                        tracing::warn!(chat_id = chat_id, error = %format!("{:#}", e), "thumbnail rejected, retrying without it");
+                        continue;
+                    }
+                    SendRetryAction::DropFileIdCache => {
+                        invalidate_op_cache(db, op).await;
+                        pace(chat_id).await;
+                        continue;
+                    }
+                    SendRetryAction::RetryFlood { .. } | SendRetryAction::RetryTransient { .. } => {
+                        wait_retry_action(chat_id, &e, action, "rich_op").await;
+                        pace(chat_id).await;
+                        continue;
+                    }
+                    _ => return Err(e),
                 }
-                SendRetryAction::DropFileIdCache => {
-                    invalidate_op_cache(db, op).await;
-                    pace(chat_id).await;
-                    continue;
-                }
-                SendRetryAction::RetryFlood { delay } => {
-                    tracing::warn!(chat_id = chat_id, wait_secs = delay.as_secs(), error = %format!("{:#}", e), "op send flood control, backing off");
-                    tokio::time::sleep(delay).await;
-                    pace(chat_id).await;
-                    continue;
-                }
-                SendRetryAction::RetryTransient { delay } => {
-                    tracing::warn!(chat_id = chat_id, backoff = delay.as_secs(), error = %format!("{:#}", e), "op send transient error, backing off");
-                    tokio::time::sleep(delay).await;
-                    pace(chat_id).await;
-                    continue;
-                }
-                _ => return Err(e),
-            },
+            }
         }
     }
 }
@@ -2074,7 +2105,7 @@ pub async fn send_entry_msg(
         };
         let lp = if i == 0 { link_preview } else { false };
         let reply_to = first_msg.as_ref().map(|m| m.id);
-        match send_chunk_with_retry(bot, chat_id, &text, lp, reply_to).await {
+        match send_single_html(bot, chat_id, &text, lp, reply_to).await {
             Ok(m) => {
                 if first_msg.is_none() {
                     first_msg = Some(m);
@@ -2104,7 +2135,7 @@ pub async fn send_entry_msg(
     })
 }
 
-async fn send_single_html(
+pub(crate) async fn send_single_html(
     bot: &Client,
     chat_id: i64,
     html_text: &str,
@@ -2138,24 +2169,10 @@ async fn send_single_html(
             Ok(m) => return Ok(m),
             Err(e) => {
                 let err = anyhow::Error::new(e);
-                match retry.next_action(&err) {
-                    SendRetryAction::RetryFlood { delay } => {
-                        tracing::warn!(
-                            chat_id = chat_id,
-                            wait_secs = delay.as_secs(),
-                            "flood control, backing off"
-                        );
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                    SendRetryAction::RetryTransient { delay } => {
-                        tracing::warn!(
-                            chat_id = chat_id,
-                            backoff = delay.as_secs(),
-                            error = %format!("{:#}", err),
-                            "text send transient error, backing off"
-                        );
-                        tokio::time::sleep(delay).await;
+                let action = retry.next_action(&err);
+                match action {
+                    SendRetryAction::RetryFlood { .. } | SendRetryAction::RetryTransient { .. } => {
+                        wait_retry_action(chat_id, &err, action, "text").await;
                         continue;
                     }
                     SendRetryAction::FallbackPlainText => {
@@ -2175,16 +2192,6 @@ async fn send_single_html(
             }
         }
     }
-}
-
-pub(crate) async fn send_chunk_with_retry(
-    bot: &Client,
-    chat_id: i64,
-    text: &str,
-    link_preview: bool,
-    reply_to: Option<i32>,
-) -> anyhow::Result<Message> {
-    send_single_html(bot, chat_id, text, link_preview, reply_to).await
 }
 
 pub fn tg_message_link(msg: &Message) -> Option<String> {

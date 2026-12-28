@@ -167,7 +167,7 @@ pub const REPO_URL: &str = "https://github.com/fynhq/tgsrssr";
 
 fn about_text(lang: Lang) -> String {
     let version_link = format!(r#"<a href="{REPO_URL}">v{VERSION}</a>"#);
-    i18n::t(lang, "start_text").replace("{}", &version_link)
+    i18n::fill(i18n::t(lang, "start_text"), &[&version_link])
 }
 
 async fn send_about(bot: &Client, chat_id: i64, lang: Lang) -> ResponseResult<()> {
@@ -247,7 +247,7 @@ async fn handle_set(
 async fn send_chunks(bot: &Client, chat_id: i64, chunks: &[String]) -> ResponseResult<()> {
     let mut first_msg: Option<i32> = None;
     for (i, chunk) in chunks.iter().enumerate() {
-        match crate::push::send_chunk_with_retry(bot, chat_id, chunk, false, first_msg).await {
+        match crate::push::send_single_html(bot, chat_id, chunk, false, first_msg).await {
             Ok(m) => {
                 if first_msg.is_none() {
                     first_msg = Some(m.id);
@@ -614,7 +614,21 @@ async fn handle_sub(
     Ok(())
 }
 
+const TEST_REPORT_MAX_UNITS: usize = 4000;
+
+fn clamp_test_report_text(text: String) -> String {
+    if crate::htmltext::utf16_len(&text) > TEST_REPORT_MAX_UNITS {
+        format!(
+            "{}…",
+            crate::htmltext::take_utf16_prefix(&text, TEST_REPORT_MAX_UNITS - 1)
+        )
+    } else {
+        text
+    }
+}
+
 async fn test_report(bot: &Client, chat: i64, progress_id: i32, text: String) {
+    let text = clamp_test_report_text(text);
     match bot.edit_message_text(chat, progress_id, text.clone()).await {
         Ok(_) => {}
         Err(e) => match crate::ui::edit_failure_action(&e) {
@@ -897,9 +911,7 @@ async fn handle_test(
                 error = format!("{:#}", e),
                 "test: failed to read subscriptions; using defaults"
             );
-            config_warnings.push(
-                i18n::t(lang, "test_config_read_failed").replace("{:#}", &format!("{:#}", e)),
-            );
+            config_warnings.push(i18n::t_err(lang, "test_config_read_failed", &e));
             Vec::new()
         }
     };
@@ -917,9 +929,7 @@ async fn handle_test(
                 error = format!("{:#}", e),
                 "test: failed to read effective config; using defaults"
             );
-            config_warnings.push(
-                i18n::t(lang, "test_config_read_failed").replace("{:#}", &format!("{:#}", e)),
-            );
+            config_warnings.push(i18n::t_err(lang, "test_config_read_failed", &e));
             None
         }
     };
@@ -1173,7 +1183,7 @@ async fn handle_test(
                 bot,
                 msg.chat.id,
                 progress_id,
-                i18n::t(lang, "test_push_failed").replace("{:#}", &format!("{:#}", e)),
+                i18n::t_err(lang, "test_push_failed", &e),
             )
             .await;
         }
@@ -1193,6 +1203,17 @@ async fn handle_cookies(
     lang: Lang,
 ) -> ResponseResult<()> {
     crate::ui::render_cookies_panel(bot, crate::ui::PageTarget::Send(msg.chat.id), state, lang)
+        .await?;
+    Ok(())
+}
+
+async fn send_find_query_failed(
+    bot: &Client,
+    chat_id: i64,
+    lang: Lang,
+    err: &anyhow::Error,
+) -> ResponseResult<()> {
+    bot.send_message(chat_id, i18n::t_err(lang, "find_query_failed", err))
         .await?;
     Ok(())
 }
@@ -1219,15 +1240,7 @@ pub async fn handle_find(
                             return Ok(());
                         }
                         Err(e) => {
-                            bot.send_message(
-                                msg.chat.id,
-                                i18n::t(lang, "find_query_failed").replacen(
-                                    "{:#}",
-                                    &format!("{:#}", e),
-                                    1,
-                                ),
-                            )
-                            .await?;
+                            send_find_query_failed(bot, msg.chat.id, lang, &e).await?;
                             return Ok(());
                         }
                     }
@@ -1237,15 +1250,7 @@ pub async fn handle_find(
                     let chats = match db::list_chats(&state.db, user_id).await {
                         Ok(c) => c,
                         Err(e) => {
-                            bot.send_message(
-                                msg.chat.id,
-                                i18n::t(lang, "find_query_failed").replacen(
-                                    "{:#}",
-                                    &format!("{:#}", e),
-                                    1,
-                                ),
-                            )
-                            .await?;
+                            send_find_query_failed(bot, msg.chat.id, lang, &e).await?;
                             return Ok(());
                         }
                     };
@@ -1285,15 +1290,7 @@ pub async fn handle_find(
                         return Ok(());
                     }
                     Err(e) => {
-                        bot.send_message(
-                            msg.chat.id,
-                            i18n::t(lang, "find_query_failed").replacen(
-                                "{:#}",
-                                &format!("{:#}", e),
-                                1,
-                            ),
-                        )
-                        .await?;
+                        send_find_query_failed(bot, msg.chat.id, lang, &e).await?;
                         return Ok(());
                     }
                 }
@@ -1395,7 +1392,7 @@ async fn load_sub_owned(
                 bot,
                 chat,
                 prompt_msg_id,
-                &i18n::t(lang, "load_sub_db_err").replace("{:#}", &format!("{:#}", e)),
+                &i18n::t_err(lang, "load_sub_db_err", &e),
             )
             .await;
             return None;
@@ -1416,7 +1413,7 @@ async fn load_sub_owned(
                 bot,
                 chat,
                 prompt_msg_id,
-                &i18n::t(lang, "load_sub_db_err").replace("{:#}", &format!("{:#}", e)),
+                &i18n::t_err(lang, "load_sub_db_err", &e),
             )
             .await;
             return None;
@@ -1506,7 +1503,7 @@ pub async fn handle_pending_op(
                         bot,
                         msg.chat.id,
                         prompt_msg_id,
-                        &i18n::t(lang, "rename_failed").replace("{:#}", &format!("{:#}", e)),
+                        &i18n::t_err(lang, "rename_failed", &e),
                     )
                     .await;
                 }
@@ -1569,7 +1566,7 @@ pub async fn handle_pending_op(
                         bot,
                         msg.chat.id,
                         prompt_msg_id,
-                        &i18n::t(lang, "cookie_save_failed").replace("{:#}", &format!("{:#}", e)),
+                        &i18n::t_err(lang, "cookie_save_failed", &e),
                     )
                     .await;
                 }
@@ -1662,7 +1659,7 @@ pub async fn handle_pending_op(
                         bot,
                         msg.chat.id,
                         prompt_msg_id,
-                        &i18n::t(lang, "fkw_save_failed").replace("{:#}", &format!("{:#}", e)),
+                        &i18n::t_err(lang, "fkw_save_failed", &e),
                     )
                     .await;
                 }
@@ -1812,6 +1809,15 @@ async fn handle_loget(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_report_text_is_clamped_to_message_budget() {
+        let long = "字".repeat(TEST_REPORT_MAX_UNITS + 50);
+        let clamped = clamp_test_report_text(long);
+        assert!(crate::htmltext::utf16_len(&clamped) <= TEST_REPORT_MAX_UNITS);
+        assert!(clamped.ends_with('…'));
+        assert_eq!(clamp_test_report_text("short".to_string()), "short");
+    }
 
     #[test]
     fn about_text_links_version_to_repo() {

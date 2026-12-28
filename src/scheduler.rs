@@ -779,23 +779,13 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
                     return Ok(MediaGateAction::DeferContinue);
                 }
             };
-            if notify_oversized && stored == 0 {
-                notify_oversized_videos(
-                    bot,
-                    lang,
-                    owner_id,
-                    chat_title,
-                    &entry_link,
-                    None,
-                    false,
-                    oversized,
-                )
-                .await;
-            }
             let step = policy::media_retry_step(true, true, stored, !notify_warnings.is_empty());
             match step {
                 policy::MediaRetryStep::Abandon { fail_count } => {
                     warn!(entry_id = %eid, feed = %cfg.feed_url, count = fail_count, "MediaOnly download retries exhausted, abandoning");
+                    // Persist the terminal state before notifying so a failed write cannot repeat the notice.
+                    db::mark_entry_sent(&state.db, &cfg.chat_id, &cfg.feed_url, eid).await?;
+                    clear_media_retry_key(state, cfg, eid).await;
                     let msg = push_fail_msg(
                         lang,
                         i18n::t(lang, "notif_abandoned"),
@@ -808,8 +798,6 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
                         &entry_link,
                     );
                     notify_owner_html(bot, state, &cfg.chat_id, &msg).await;
-                    clear_media_retry_key(state, cfg, eid).await;
-                    db::mark_entry_sent(&state.db, &cfg.chat_id, &cfg.feed_url, eid).await?;
                     return Ok(MediaGateAction::Continue);
                 }
                 policy::MediaRetryStep::Retry { fail_count, notify } => {
@@ -818,6 +806,19 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
                     {
                         warn!(entry_id = %eid, feed = %cfg.feed_url, error = %e, "media_dl_fail counter write failed, deferring without notice");
                         return Ok(MediaGateAction::DeferContinue);
+                    }
+                    if notify_oversized && stored == 0 {
+                        notify_oversized_videos(
+                            bot,
+                            lang,
+                            owner_id,
+                            chat_title,
+                            &entry_link,
+                            None,
+                            false,
+                            oversized,
+                        )
+                        .await;
                     }
                     if notify {
                         notify_download_failed(
@@ -843,6 +844,8 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
                 _ => unreachable!("media-only download-failure step kind mismatch"),
             }
         }
+        db::mark_entry_sent(&state.db, &cfg.chat_id, &cfg.feed_url, eid).await?;
+        clear_media_retry_key(state, cfg, eid).await;
         if notify_oversized && !oversized.is_empty() {
             notify_oversized_videos(
                 bot,
@@ -869,8 +872,6 @@ async fn media_gate(ctx: &MediaGateCtx<'_>) -> anyhow::Result<MediaGateAction> {
             )
             .await;
         }
-        clear_media_retry_key(state, cfg, eid).await;
-        db::mark_entry_sent(&state.db, &cfg.chat_id, &cfg.feed_url, eid).await?;
         return Ok(MediaGateAction::Continue);
     }
 
@@ -1977,6 +1978,47 @@ async fn drop_outbox_row(state: &AppState, row_id: i64) {
     }
 }
 
+async fn default_owner_lang(state: &AppState, chat_id: &str) -> Lang {
+    match db::get_chat_owner(&state.db, chat_id).await {
+        Ok(Some(owner)) => owner_lang(state, owner).await,
+        _ => Lang::En,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveredUnmarkedAction {
+    NotRemembered,
+    Dropped,
+    MarkFailed,
+}
+
+// Previously delivered but unmarked entries must be marked and dropped before any timeout or
+// media-abandon decision; otherwise the owner gets a false abandonment notice.
+async fn resolve_delivered_unmarked(
+    state: &AppState,
+    row: &db::OutboxRow,
+) -> DeliveredUnmarkedAction {
+    if !state
+        .is_delivered_unmarked(&row.chat_id, &row.feed_url, &row.entry_id)
+        .await
+    {
+        return DeliveredUnmarkedAction::NotRemembered;
+    }
+    match db::mark_entry_sent(&state.db, &row.chat_id, &row.feed_url, &row.entry_id).await {
+        Ok(()) => {
+            state
+                .forget_delivered_unmarked(&row.chat_id, &row.feed_url, &row.entry_id)
+                .await;
+            info!(entry_id = %row.entry_id, feed = %row.feed_url, "outbox entry previously delivered; marked sent and dropped");
+            DeliveredUnmarkedAction::Dropped
+        }
+        Err(e) => {
+            warn!(entry_id = %row.entry_id, feed = %row.feed_url, error = %e, "outbox entry previously delivered but mark still fails; skipping send");
+            DeliveredUnmarkedAction::MarkFailed
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutboxAbandonTimeout {
     Unattempted7d,
@@ -2026,10 +2068,7 @@ async fn abandon_outbox_row(
         warn!(entry_id = %row.entry_id, error = %e, "outbox: failed to mark abandoned entry as sent; keeping the row");
         return false;
     }
-    let lang = match db::get_chat_owner(&state.db, &row.chat_id).await {
-        Ok(Some(owner)) => owner_lang(state, owner).await,
-        _ => Lang::En,
-    };
+    let lang = default_owner_lang(state, &row.chat_id).await;
     let entry_link = extract_entry_link_from_json(&row.entry_json);
     let msg = push_fail_msg(
         lang,
@@ -2214,6 +2253,18 @@ async fn run_outbox_retry(
                 continue;
             }
         }
+        match resolve_delivered_unmarked(state, &row).await {
+            DeliveredUnmarkedAction::Dropped => {
+                drop_outbox_row(state, row.id).await;
+                dropped += 1;
+                continue;
+            }
+            DeliveredUnmarkedAction::MarkFailed => {
+                skipped += 1;
+                continue;
+            }
+            DeliveredUnmarkedAction::NotRemembered => {}
+        }
 
         let row_now = Timestamp::now().as_second();
         if let Some(timeout) =
@@ -2262,10 +2313,7 @@ async fn run_outbox_retry(
             all_media.into_iter().filter(|m| m.path.exists()).collect();
         let media_lost = had_media && media_items.len() < original_count;
 
-        let lang = match db::get_chat_owner(&state.db, &row.chat_id).await {
-            Ok(Some(owner)) => owner_lang(state, owner).await,
-            _ => Lang::En,
-        };
+        let lang = default_owner_lang(state, &row.chat_id).await;
         let opts = push::RenderOpts {
             mode: ContentMode::from_str(&row.content_mode),
             source: push::SourceDisplay::from_str(&row.source_display),
@@ -2337,27 +2385,6 @@ async fn run_outbox_retry(
             }
         }
 
-        if state
-            .is_delivered_unmarked(&row.chat_id, &row.feed_url, &row.entry_id)
-            .await
-        {
-            match db::mark_entry_sent(&state.db, &row.chat_id, &row.feed_url, &row.entry_id).await {
-                Ok(()) => {
-                    state
-                        .forget_delivered_unmarked(&row.chat_id, &row.feed_url, &row.entry_id)
-                        .await;
-                    info!(entry_id = %row.entry_id, feed = %row.feed_url, "outbox entry previously delivered; marked sent and dropped");
-                    drop_outbox_row(state, row.id).await;
-                    dropped += 1;
-                }
-                Err(e) => {
-                    warn!(entry_id = %row.entry_id, feed = %row.feed_url, error = %e, "outbox entry previously delivered but mark still fails; skipping send");
-                    skipped += 1;
-                }
-            }
-            continue;
-        }
-
         if media_lost {
             maybe_notify_outbox_media_lost(bot, state, &row, original_count, media_items.len())
                 .await;
@@ -2423,7 +2450,6 @@ async fn run_outbox_retry(
         match result {
             Ok(send_outcome) => {
                 info!(entry_id = %row.entry_id, feed = %row.feed_url, "outbox retry succeeded");
-                sent += 1;
                 let needs_notice = send_outcome.text_partial
                     || send_outcome.media_failed
                     || send_outcome.uncertain;
@@ -2442,7 +2468,7 @@ async fn run_outbox_retry(
                     chat_title: &chat_title,
                     lang,
                 };
-                let _ = apply_send_success(
+                let marked = apply_send_success(
                     &effects,
                     &send_outcome,
                     &SendSuccessExtras {
@@ -2458,6 +2484,11 @@ async fn run_outbox_retry(
                     "outbox: failed to mark entry sent (may re-push on re-subscribe)",
                 )
                 .await;
+                if marked {
+                    sent += 1;
+                } else {
+                    skipped += 1;
+                }
             }
             Err(e) => {
                 if let Some(new_id) = migrated_chat_id_from_error(&e) {
@@ -2575,6 +2606,18 @@ async fn run_outbox_retry(
                 continue;
             }
         }
+        match resolve_delivered_unmarked(state, &row).await {
+            DeliveredUnmarkedAction::Dropped => {
+                drop_outbox_row(state, row.id).await;
+                dropped += 1;
+                continue;
+            }
+            DeliveredUnmarkedAction::MarkFailed => {
+                skipped += 1;
+                continue;
+            }
+            DeliveredUnmarkedAction::NotRemembered => {}
+        }
         let row_now = Timestamp::now().as_second();
         let Some(timeout) =
             outbox_abandon_timeout(row.created_at, row.first_attempt_at, row.attempts, row_now)
@@ -2608,13 +2651,9 @@ async fn run_outbox_retry(
 }
 
 fn extract_entry_link_from_json(entry_json: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(entry_json).ok()?;
-    v.get("links")
-        .and_then(|l| l.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|l| l.get("href"))
-        .and_then(|h| h.as_str())
-        .map(|s| s.to_string())
+    serde_json::from_str::<feed_rs::model::Entry>(entry_json)
+        .ok()
+        .and_then(|e| fetcher::entry_link(&e))
 }
 
 #[cfg(test)]

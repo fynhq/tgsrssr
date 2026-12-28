@@ -3,22 +3,6 @@
 use super::data::CallbackOp;
 use super::*;
 
-pub(super) fn is_config_op(op: CallbackOp) -> bool {
-    matches!(
-        op,
-        CallbackOp::Config
-            | CallbackOp::ConfigInterval
-            | CallbackOp::ConfigMode
-            | CallbackOp::ConfigSource
-            | CallbackOp::ConfigLinkPreview
-            | CallbackOp::ConfigCaption
-            | CallbackOp::ResumeAll
-            | CallbackOp::ConfigIntervalValue
-            | CallbackOp::ConfigModeValue
-            | CallbackOp::ConfigSourceValue
-    )
-}
-
 #[derive(Clone, Copy)]
 enum ChatFlag {
     LinkPreview,
@@ -103,9 +87,7 @@ async fn toggle_chat_flag(ctx: &CallbackCtx<'_>, cid: &str, flag: ChatFlag) -> R
         }
         Err(e) => {
             answer_cb(bot, ctx.qid)
-                .text(toast_text(
-                    i18n::t(lang, "set_failed").replace("{:#}", &format!("{:#}", e)),
-                ))
+                .text(toast_text(i18n::t_err(lang, "set_failed", &e)))
                 .await
                 .ok();
         }
@@ -172,9 +154,7 @@ async fn toggle_feed_flag(ctx: &CallbackCtx<'_>, id: i64, flag: FeedFlag) -> Res
         }
         Err(e) => {
             answer_cb(bot, qid)
-                .text(toast_text(
-                    i18n::t(lang, "set_failed").replace("{:#}", &format!("{:#}", e)),
-                ))
+                .text(toast_text(i18n::t_err(lang, "set_failed", &e)))
                 .await
                 .ok();
         }
@@ -289,9 +269,7 @@ pub(super) async fn config(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                     }
                     Err(e) => {
                         answer_cb(bot, qid)
-                            .text(toast_text(
-                                i18n::t(lang, "op_failed").replace("{:#}", &format!("{:#}", e)),
-                            ))
+                            .text(toast_text(i18n::t_err(lang, "op_failed", &e)))
                             .await
                             .ok();
                     }
@@ -339,9 +317,7 @@ pub(super) async fn config(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                     }
                     Err(e) => {
                         answer_cb(bot, qid)
-                            .text(toast_text(
-                                i18n::t(lang, "set_failed").replace("{:#}", &format!("{:#}", e)),
-                            ))
+                            .text(toast_text(i18n::t_err(lang, "set_failed", &e)))
                             .await
                             .ok();
                     }
@@ -351,28 +327,6 @@ pub(super) async fn config(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
         _ => {}
     }
     Ok(())
-}
-
-pub(super) fn is_source_op(op: CallbackOp) -> bool {
-    matches!(
-        op,
-        CallbackOp::Source
-            | CallbackOp::SourcePause
-            | CallbackOp::SourceResume
-            | CallbackOp::SourceRename
-            | CallbackOp::SourceIntervalPage
-            | CallbackOp::SourceModePage
-            | CallbackOp::SourceSourcePage
-            | CallbackOp::SourceCaption
-            | CallbackOp::SourceLinkPreview
-            | CallbackOp::SourceFilter
-            | CallbackOp::SourceFilterToggle
-            | CallbackOp::SourceFilterMode
-            | CallbackOp::SourceFilterKeywords
-            | CallbackOp::SourceIntervalValue
-            | CallbackOp::SourceModeValue
-            | CallbackOp::SourceSourceValue
-    )
 }
 
 pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
@@ -435,9 +389,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                     }
                     Err(e) => {
                         answer_cb(bot, qid)
-                            .text(toast_text(
-                                i18n::t(lang, "op_failed").replace("{:#}", &format!("{:#}", e)),
-                            ))
+                            .text(toast_text(i18n::t_err(lang, "op_failed", &e)))
                             .await
                             .ok();
                     }
@@ -595,10 +547,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                         }
                         Err(e) => {
                             answer_cb(bot, qid)
-                                .text(toast_text(
-                                    i18n::t(lang, "set_failed")
-                                        .replace("{:#}", &format!("{:#}", e)),
-                                ))
+                                .text(toast_text(i18n::t_err(lang, "set_failed", &e)))
                                 .await
                                 .ok();
                         }
@@ -645,10 +594,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                         }
                         Err(e) => {
                             answer_cb(bot, qid)
-                                .text(toast_text(
-                                    i18n::t(lang, "set_failed")
-                                        .replace("{:#}", &format!("{:#}", e)),
-                                ))
+                                .text(toast_text(i18n::t_err(lang, "set_failed", &e)))
                                 .await
                                 .ok();
                         }
@@ -782,10 +728,7 @@ pub(super) async fn source(ctx: &CallbackCtx<'_>) -> ResponseResult<()> {
                         }
                         Err(e) => {
                             answer_cb(bot, qid)
-                                .text(toast_text(
-                                    i18n::t(lang, "set_failed")
-                                        .replace("{:#}", &format!("{:#}", e)),
-                                ))
+                                .text(toast_text(i18n::t_err(lang, "set_failed", &e)))
                                 .await
                                 .ok();
                         }

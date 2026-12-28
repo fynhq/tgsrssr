@@ -24,14 +24,20 @@ pub(crate) enum RedirectPolicy {
     Return,
 }
 
+// Canonical scheme://host:port key shared by origin comparisons across modules.
+pub(crate) fn url_authority(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    let host = u.host_str()?.to_lowercase();
+    let port = u.port_or_known_default().unwrap_or(80);
+    Some(format!("{}://{}:{}", u.scheme(), host, port))
+}
+
 // The trusted-private-host bypass must not survive a redirect or embedded URL to another authority.
 pub(crate) fn same_origin(a: &str, b: &str) -> bool {
-    let (Ok(ua), Ok(ub)) = (url::Url::parse(a), url::Url::parse(b)) else {
-        return false;
-    };
-    ua.scheme() == ub.scheme()
-        && ua.host_str() == ub.host_str()
-        && ua.port_or_known_default() == ub.port_or_known_default()
+    match (url_authority(a), url_authority(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 pub(crate) async fn get_follow_redirects<F>(
