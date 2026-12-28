@@ -151,6 +151,10 @@ pub fn is_message_too_long(err: &anyhow::Error) -> bool {
     })
 }
 
+pub fn is_media_empty_error(err: &anyhow::Error) -> bool {
+    rpc_error(err).is_some_and(|rpc| rpc.code == 400 && rpc.name == "MEDIA_EMPTY")
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SendRetryPolicy {
     pub flood: bool,
@@ -328,8 +332,8 @@ mod tests {
 
     use super::{
         classify_send_error, counts_toward_send_disable, flood_wait_secs, is_ambiguous_send_error,
-        is_auth_error, is_forbidden_error, is_message_too_long, pace, SendFailureClass,
-        SendRetryAction, SendRetryPolicy, SendRetryState,
+        is_auth_error, is_forbidden_error, is_media_empty_error, is_message_too_long, pace,
+        SendFailureClass, SendRetryAction, SendRetryPolicy, SendRetryState,
     };
     use vaegram::{Error, RpcError};
 
@@ -419,6 +423,13 @@ mod tests {
         )));
         assert!(!is_message_too_long(&rpc(400, "ENTITIES_TOO_LONG", None)));
         assert!(!is_message_too_long(&rpc(400, "PEER_ID_INVALID", None)));
+    }
+
+    #[test]
+    fn media_empty_is_matched_explicitly() {
+        assert!(is_media_empty_error(&rpc(400, "MEDIA_EMPTY", None)));
+        assert!(!is_media_empty_error(&rpc(400, "DOCUMENT_INVALID", None)));
+        assert!(!is_media_empty_error(&rpc(500, "MEDIA_EMPTY", None)));
     }
 
     #[test]

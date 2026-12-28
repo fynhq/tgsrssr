@@ -736,8 +736,11 @@ enum MainMediaFailureAction {
     Fallback,
 }
 
-fn main_media_failure_action(sent: usize, class: SendFailureClass) -> MainMediaFailureAction {
-    if sent > 0 {
+fn main_media_failure_action(
+    delivered_any: bool,
+    class: SendFailureClass,
+) -> MainMediaFailureAction {
+    if delivered_any {
         return MainMediaFailureAction::Fallback;
     }
     match class {
@@ -982,10 +985,10 @@ impl TailDelivery {
                     "retweet inline images send failed"
                 );
                 self.media_failed = true;
-                if rt_is_sole_carrier && sent == 0 && ambiguous {
+                if rt_is_sole_carrier && delivered.is_none() && ambiguous {
                     self.carrier_uncertain = true;
                 }
-                if rt_is_sole_carrier && sent > 0 {
+                if rt_is_sole_carrier && delivered.is_some() {
                     self.caption_delivered = true;
                     if self.anchor.is_none() {
                         self.anchor = delivered.map(|m| *m);
@@ -1131,16 +1134,16 @@ async fn fallback_after_main_media_failure(
     docs: &[&MediaItem],
     rt_photos: &[&MediaItem],
     overflow_chunks: &[String],
-    sent: usize,
+    delivered_any: bool,
     delivered: Option<&Message>,
     error: anyhow::Error,
 ) -> anyhow::Result<SendOutcome> {
-    let mut tail = TailDelivery::new(delivered.cloned(), sent > 0, true);
-    let text_only = sent == 0;
-    let mut text_delivered = sent > 0;
+    let mut tail = TailDelivery::new(delivered.cloned(), delivered_any, true);
+    let text_only = !delivered_any;
+    let mut text_delivered = delivered_any;
     let mut text_partial = false;
     let mut overflow_to_send: &[String] = overflow_chunks;
-    if sent == 0 {
+    if !delivered_any {
         overflow_to_send = &[];
         if let Some((body, footer)) = format_entry_parts(entry, feed_title, author, opts, meta) {
             match send_entry_msg(bot, chat_id, &body, &footer, opts.link_preview).await {
@@ -1377,7 +1380,8 @@ pub async fn send_entry_with_media(
                     error = %err_str,
                     "media send failed"
                 );
-                match main_media_failure_action(sent, failure_class) {
+                let delivered_any = delivered.is_some();
+                match main_media_failure_action(delivered_any, failure_class) {
                     MainMediaFailureAction::Propagate => return Err(e),
                     MainMediaFailureAction::Uncertain => {
                         tracing::warn!(
@@ -1401,7 +1405,7 @@ pub async fn send_entry_with_media(
                     &docs,
                     &rt_photos,
                     &overflow_chunks,
-                    sent,
+                    delivered_any,
                     delivered.as_deref(),
                     e,
                 )
@@ -1445,6 +1449,11 @@ enum RichOp<'a> {
     Gif(&'a MediaItem),
     Video(&'a MediaItem),
     Group(Vec<&'a MediaItem>),
+}
+
+fn should_split_group_on_media_empty(op: &RichOp<'_>, err: &anyhow::Error) -> bool {
+    matches!(op, RichOp::Group(items) if items.len() > 1)
+        && crate::sendpolicy::is_media_empty_error(err)
 }
 
 fn build_rich_ops<'a>(
@@ -1691,6 +1700,50 @@ async fn send_rich_ops(
             reply_first_to
         };
         match send_op(bot, db, chat_id, op_caption, caption_above, op, reply_to).await {
+            Err(e) if should_split_group_on_media_empty(op, &e) => {
+                let RichOp::Group(items) = op else {
+                    unreachable!();
+                };
+                tracing::warn!(
+                    media_count = items.len(),
+                    error = %format!("{:#}", e),
+                    "media group rejected as empty; splitting into single sends"
+                );
+                for (j, item) in items.iter().enumerate() {
+                    pace(chat_id).await;
+                    let split_op = if item.kind == MediaKind::Video {
+                        RichOp::Video(item)
+                    } else {
+                        RichOp::Photo(item)
+                    };
+                    let split_caption = if j == 0 { op_caption } else { "" };
+                    let split_reply_to = if j == 0 {
+                        reply_to
+                    } else {
+                        first_msg.as_ref().map(|m| m.id).or(resume_anchor)
+                    };
+                    match send_op(
+                        bot,
+                        db,
+                        chat_id,
+                        split_caption,
+                        j == 0 && caption_above,
+                        &split_op,
+                        split_reply_to,
+                    )
+                    .await
+                    {
+                        Ok(msgs) => {
+                            if first_msg.is_none() {
+                                first_msg = msgs.into_iter().next();
+                            }
+                        }
+                        Err(split_err) => {
+                            return Err((i, first_msg.map(Box::new), split_err));
+                        }
+                    }
+                }
+            }
             Err(e) => return Err((i, first_msg.map(Box::new), e)),
             Ok(msgs) => {
                 if first_msg.is_none() {
@@ -1747,6 +1800,7 @@ async fn send_op(
                 chat_id,
                 op,
                 false,
+                true,
                 |cache_enabled, _attach_thumb| async move {
                     let inp = resolve_photo_input(db, p, "photo", cache_enabled).await?;
                     let mut req = bot.send_photo(chat_id, inp.source()?);
@@ -1772,6 +1826,7 @@ async fn send_op(
                 chat_id,
                 op,
                 false,
+                true,
                 |cache_enabled, _attach_thumb| async move {
                     let inp = resolve_input(db, g, "gif", cache_enabled).await?;
                     let mut req = bot.send_animation(chat_id, inp.source()?);
@@ -1800,6 +1855,7 @@ async fn send_op(
                 chat_id,
                 op,
                 v.thumb_path.is_some(),
+                true,
                 |cache_enabled, attach_thumb| async move {
                     let inp = resolve_input(db, v, "video", cache_enabled).await?;
                     let thumb_data = match (&v.thumb_path, attach_thumb) {
@@ -1840,7 +1896,15 @@ async fn send_op(
                 chat_id,
                 op,
                 has_thumb,
+                false,
                 |cache_enabled, attach_thumb| async move {
+                    tracing::info!(
+                        chat_id,
+                        media_count = items.len(),
+                        cache_enabled,
+                        attach_thumb,
+                        "media group send attempt"
+                    );
                     let mut inputs = Vec::with_capacity(items.len());
                     for m in items.iter() {
                         let mode = group_item_mode(m);
@@ -1861,6 +1925,30 @@ async fn send_op(
                     }
                     let mut group: Vec<VtInputMedia> = Vec::with_capacity(items.len());
                     for (j, (m, inp)) in items.iter().zip(inputs.iter()).enumerate() {
+                        let (input_source, input_size) = match inp {
+                            InputMediaFile::Path { path, .. } => {
+                                ("path", Some(tokio::fs::metadata(path).await?.len()))
+                            }
+                            InputMediaFile::FileId(_) => ("file_id", None),
+                            InputMediaFile::Bytes { bytes, .. } => {
+                                ("bytes", Some(bytes.len() as u64))
+                            }
+                        };
+                        let thumbnail_size = match thumb_data.get(j) {
+                            Some(Some((_, bytes))) => Some(bytes.len()),
+                            _ => None,
+                        };
+                        tracing::info!(
+                            chat_id,
+                            item_index = j,
+                            media_kind = ?m.kind,
+                            declared_size = m.size,
+                            input_size = ?input_size,
+                            input_source,
+                            thumbnail_size = ?thumbnail_size,
+                            content_hash = %m.content_hash,
+                            "media group item prepared"
+                        );
                         let source = inp.source()?;
                         let mut media = match m.kind {
                             MediaKind::Video => VtInputMedia::video(source),
@@ -1890,7 +1978,17 @@ async fn send_op(
                     if let Some(rid) = reply_to {
                         req = req.reply_to(ReplyParameters::new(rid));
                     }
-                    req.await.map_err(anyhow::Error::new)
+                    req.await.map_err(|e| {
+                        let error = anyhow::Error::new(e);
+                        tracing::warn!(
+                            media_count = items.len(),
+                            cache_enabled,
+                            attach_thumb,
+                            error = %format!("{:#}", error),
+                            "media group request failed"
+                        );
+                        error
+                    })
                 },
             )
             .await?;
@@ -1908,6 +2006,7 @@ async fn send_with_cache_retry<T, F, Fut>(
     chat_id: i64,
     op: &RichOp<'_>,
     has_thumb: bool,
+    retry_media_empty: bool,
     mut attempt: F,
 ) -> anyhow::Result<T>
 where
@@ -1918,6 +2017,9 @@ where
     loop {
         match attempt(retry.use_file_id(), retry.use_thumbnail()).await {
             Ok(v) => return Ok(v),
+            Err(e) if !retry_media_empty && crate::sendpolicy::is_media_empty_error(&e) => {
+                return Err(e);
+            }
             Err(e) => match retry.next_action(&e) {
                 SendRetryAction::DropThumbnail => {
                     tracing::warn!(chat_id = chat_id, error = %format!("{:#}", e), "thumbnail rejected, retrying without it");
@@ -2139,8 +2241,8 @@ mod tests {
         use MainMediaFailureAction::{Fallback, Propagate, Uncertain};
         use SendFailureClass::{Ambiguous, Retryable};
 
-        assert_eq!(main_media_failure_action(0, Retryable), Propagate);
-        assert_eq!(main_media_failure_action(0, Ambiguous), Uncertain);
+        assert_eq!(main_media_failure_action(false, Retryable), Propagate);
+        assert_eq!(main_media_failure_action(false, Ambiguous), Uncertain);
         for class in [
             SendFailureClass::Fatal,
             SendFailureClass::Auth,
@@ -2149,10 +2251,29 @@ mod tests {
             SendFailureClass::Thumbnail,
             SendFailureClass::HtmlParse,
         ] {
-            assert_eq!(main_media_failure_action(0, class), Fallback);
+            assert_eq!(main_media_failure_action(false, class), Fallback);
         }
-        assert_eq!(main_media_failure_action(1, Retryable), Fallback);
-        assert_eq!(main_media_failure_action(1, Ambiguous), Fallback);
+        assert_eq!(main_media_failure_action(true, Retryable), Fallback);
+        assert_eq!(main_media_failure_action(true, Ambiguous), Fallback);
+    }
+
+    #[test]
+    fn only_media_empty_groups_are_split() {
+        let v = mk_item("v1", MediaKind::Video, false);
+        let p = mk_item("p1", MediaKind::Image, false);
+        let group = RichOp::Group(vec![&v, &p]);
+        assert!(should_split_group_on_media_empty(
+            &group,
+            &vae_rpc(400, "MEDIA_EMPTY")
+        ));
+        assert!(!should_split_group_on_media_empty(
+            &group,
+            &vae_rpc(400, "DOCUMENT_INVALID")
+        ));
+        assert!(!should_split_group_on_media_empty(
+            &RichOp::Video(&v),
+            &vae_rpc(400, "MEDIA_EMPTY")
+        ));
     }
 
     #[test]
