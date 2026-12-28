@@ -12,7 +12,7 @@ use crate::htmltext::{merge_adjacent_blockquotes, split_html};
 use crate::i18n::Lang;
 use crate::media::{MediaItem, MediaKind};
 use crate::richmsg::{self, RichMedia, RichMediaKind};
-use crate::sendpolicy::{pace, SendRetryAction, SendRetryPolicy, SendRetryState};
+use crate::sendpolicy::{pace, SendFailureClass, SendRetryAction, SendRetryPolicy, SendRetryState};
 
 pub use crate::htmltext::{
     escape_attr, escape_html, format_chat_id_html, format_chat_title_html,
@@ -729,9 +729,22 @@ fn doc_fallback_allowed(err: &anyhow::Error) -> bool {
     !crate::sendpolicy::is_ambiguous_send_error(err)
 }
 
-// A replay of the body is safe only when the first media op is known not to have been delivered.
-fn media_fallback_allowed(sent: usize, err: &anyhow::Error) -> bool {
-    sent > 0 || doc_fallback_allowed(err)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainMediaFailureAction {
+    Propagate,
+    Uncertain,
+    Fallback,
+}
+
+fn main_media_failure_action(sent: usize, class: SendFailureClass) -> MainMediaFailureAction {
+    if sent > 0 {
+        return MainMediaFailureAction::Fallback;
+    }
+    match class {
+        SendFailureClass::Retryable => MainMediaFailureAction::Propagate,
+        SendFailureClass::Ambiguous => MainMediaFailureAction::Uncertain,
+        _ => MainMediaFailureAction::Fallback,
+    }
 }
 
 fn doc_fallback_carrier_uncertain(carried_caption: bool, err: &anyhow::Error) -> bool {
@@ -1354,21 +1367,27 @@ pub async fn send_entry_with_media(
             }
             Err((sent, delivered, e)) => {
                 let err_str = format!("{:#}", e);
+                let failure_class = crate::sendpolicy::classify_send_error(&e);
                 tracing::warn!(
                     chat_id = chat_id,
                     entry_id = %fetcher::entry_id(entry),
                     failed_op = sent,
                     total_ops = rich_ops.len(),
+                    failure_class = ?failure_class,
                     error = %err_str,
-                    "media send failed, falling back to text"
+                    "media send failed"
                 );
-                if !media_fallback_allowed(sent, &e) {
-                    tracing::warn!(
-                        chat_id = chat_id,
-                        entry_id = %fetcher::entry_id(entry),
-                        "media send outcome uncertain; not falling back to text"
-                    );
-                    return Ok(uncertain_outcome(entry));
+                match main_media_failure_action(sent, failure_class) {
+                    MainMediaFailureAction::Propagate => return Err(e),
+                    MainMediaFailureAction::Uncertain => {
+                        tracing::warn!(
+                            chat_id = chat_id,
+                            entry_id = %fetcher::entry_id(entry),
+                            "media send outcome uncertain; not falling back to text"
+                        );
+                        return Ok(uncertain_outcome(entry));
+                    }
+                    MainMediaFailureAction::Fallback => {}
                 }
                 return fallback_after_main_media_failure(
                     bot,
@@ -2116,17 +2135,24 @@ mod tests {
     }
 
     #[test]
-    fn media_fallback_blocked_only_before_first_op() {
-        assert!(!media_fallback_allowed(
-            0,
-            &anyhow::Error::new(vaegram::Error::Timeout)
-        ));
-        assert!(!media_fallback_allowed(0, &vae_rpc(502, "BAD_GATEWAY")));
-        assert!(media_fallback_allowed(0, &vae_rpc(400, "CHAT_NOT_FOUND")));
-        assert!(media_fallback_allowed(
-            1,
-            &anyhow::Error::new(vaegram::Error::Timeout)
-        ));
+    fn main_media_failure_action_preserves_delivery_boundaries() {
+        use MainMediaFailureAction::{Fallback, Propagate, Uncertain};
+        use SendFailureClass::{Ambiguous, Retryable};
+
+        assert_eq!(main_media_failure_action(0, Retryable), Propagate);
+        assert_eq!(main_media_failure_action(0, Ambiguous), Uncertain);
+        for class in [
+            SendFailureClass::Fatal,
+            SendFailureClass::Auth,
+            SendFailureClass::Flood,
+            SendFailureClass::FileId,
+            SendFailureClass::Thumbnail,
+            SendFailureClass::HtmlParse,
+        ] {
+            assert_eq!(main_media_failure_action(0, class), Fallback);
+        }
+        assert_eq!(main_media_failure_action(1, Retryable), Fallback);
+        assert_eq!(main_media_failure_action(1, Ambiguous), Fallback);
     }
 
     #[test]
