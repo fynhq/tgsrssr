@@ -67,6 +67,9 @@ pub fn classify_vaegram(e: &vaegram::Error) -> SendFailureClass {
                 return Ambiguous;
             }
             let lower = rpc.name.to_ascii_lowercase();
+            if lower == "random_id_duplicate" {
+                return Ambiguous;
+            }
             if lower.starts_with("file_reference")
                 || matches!(
                     lower.as_str(),
@@ -387,6 +390,7 @@ mod tests {
             (rpc(400, "ENTITIES_TOO_LONG", None), HtmlParse),
             (rpc(400, "MESSAGE_TOO_LONG", None), Fatal),
             (rpc(400, "PEER_ID_INVALID", None), Fatal),
+            (rpc(400, "RANDOM_ID_DUPLICATE", None), Ambiguous),
             (rpc(403, "CHAT_WRITE_FORBIDDEN", None), Fatal),
             (rpc(401, "AUTH_KEY_UNREGISTERED", None), Auth),
             (
