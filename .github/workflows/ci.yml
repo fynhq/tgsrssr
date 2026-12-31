@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["*"]
+    # main only receives fast-forward pushes of a SHA that already passed CI on
+    # dev; check runs stay attached to the commit, so skip the re-run on main.
+    branches: ["*", "!main"]
   pull_request:
 
 # Least privilege: default the GITHUB_TOKEN to read-only repo contents.
