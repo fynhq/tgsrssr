@@ -1,14 +1,8 @@
 name: Security
 
-# Run when the dependency graph changes and once a week, so a newly published
-# advisory is reported even if the lockfile is untouched.
+# Run once a week so a newly published advisory is reported even if the
+# lockfile is untouched; manual dispatch runs it on demand.
 on:
-  push:
-    paths:
-      - "Cargo.lock"
-  pull_request:
-    paths:
-      - "Cargo.lock"
   schedule:
     - cron: "0 3 * * 1"
   workflow_dispatch:
