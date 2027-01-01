@@ -1814,17 +1814,6 @@ dependencies = [
 
 [[package]]
 name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
@@ -2055,7 +2044,7 @@ dependencies = [
  "log",
  "percent-encoding",
  "serde",
- "sha1 0.11.0",
+ "sha1",
  "sha2 0.11.3",
  "sqlx-core",
  "thiserror",
@@ -2606,9 +2595,9 @@ dependencies = [
 
 [[package]]
 name = "vaegram"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93923727082e81ebc65fe323be2cde989a4a1809601a2704be405be0577abd14"
+checksum = "00ef7b6ed96ed8d4e34aaa28f9ade2842ea43ae52dd624bce5d0cabee4f5c199"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -2616,8 +2605,8 @@ dependencies = [
  "libc",
  "num-bigint",
  "rpassword",
- "sha1 0.10.7",
- "sha2 0.10.9",
+ "sha1",
+ "sha2 0.11.3",
  "tokio",
  "warpcrypto",
 ]
